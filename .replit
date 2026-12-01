@@ -1,0 +1,20 @@
+# Replit run configuration for the static Rsbuild + React Router app.
+# `npm run build` writes dist/; deploy that folder to any static host.
+
+run = "npm run dev"
+entryfile = "src/main.tsx"
+modules = ["nodejs-24"]
+
+[devServer]
+port = 4003
+
+[[ports]]
+localPort = 4003
+externalPort = 80
+
+[env]
+NEXT_PUBLIC_DERIV_APP_ID = "1089"
+NEXT_PUBLIC_DERIV_ENV = "production"
+
+# Set your registered app id (and optional GD_* Drive credentials) in
+# Tools -> Secrets or in .env. They are baked in at build time.
