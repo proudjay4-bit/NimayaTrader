@@ -483,6 +483,13 @@ function buildSessionStopGuard(doc: XMLDocument, ir: StrategyIR): Element | null
     return createLogicNegate(doc, condition);
 }
 
+// Consecutive losses required before classic martingale multiplies the stake;
+// 1 (the default) is enough to trigger recovery after a single loss.
+function martingaleAfterLosses(ir: StrategyIR): number {
+    const raw = ir.martingale?.after_losses;
+    return typeof raw === 'number' && Number.isInteger(raw) && raw > 1 ? raw : 1;
+}
+
 // Stake progression expressed with variables instead of a registered block:
 // classic martingale multiplies after every loss and resets on a win, keeping a
 // running loss counter; reverse martingale does the opposite.
@@ -503,7 +510,19 @@ function buildStakeUpdate(doc: XMLDocument, ir: StrategyIR): Element | null {
     appendNext(doc, winSet, createVariablesSet(doc, 'losses', createMathNumber(doc, 0)));
 
     const increment = createMathChange(doc, 'losses', 1);
-    appendNext(doc, increment, scale());
+    const after = martingaleAfterLosses(ir);
+    if (after > 1) {
+        // Wait until the loss streak reaches the configured threshold before
+        // multiplying; 1 (default) needs no gate and reacts to a single loss.
+        const recovered = createControlsIf(
+            doc,
+            createLogicCompare(doc, 'GTE', createVariablesGet(doc, 'losses'), createMathNumber(doc, after)),
+            scale()
+        );
+        appendNext(doc, increment, recovered);
+    } else {
+        appendNext(doc, increment, scale());
+    }
     return createControlsIf(doc, win, winSet, increment);
 }
 

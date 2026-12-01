@@ -1,4 +1,5 @@
 import { isDemoAccount as isDemoLoginId } from '@/utils/account-helpers';
+import { api_base } from '@/external/bot-skeleton/services/api/api-base';
 import type { RiskRef } from '../types';
 import { validateWorkspace } from '../validation/validator';
  
@@ -18,6 +19,23 @@ function getRunPanel(): any | null {
  
 function getClient(): any | null {
     return getRootStore()?.core?.client ?? null;
+}
+
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * Stopping a bot is asynchronous and `dbot.runBot()` silently returns while a
+ * stop is in flight (`api_base.is_stopping`). A rescan that stops the old
+ * engine and then starts the next one can race that teardown, so wait for it
+ * to clear before asking the engine to start.
+ */
+async function waitForStopClear(timeout_ms = 8000): Promise<boolean> {
+    const started = Date.now();
+    while (api_base?.is_stopping) {
+        if (Date.now() - started >= timeout_ms) return false;
+        await wait(100);
+    }
+    return true;
 }
  
 export function isDemoAccount(): boolean {
@@ -62,6 +80,10 @@ export async function startDemoExecution(opts?: { allowLive?: boolean; risk?: Ri
         };
     }
  
+    if (!(await waitForStopClear())) {
+        return { ok: false, message: 'The previous bot is still stopping. Try again in a moment.', isDemo: demo };
+    }
+
     if (isBotRunning()) {
         return { ok: false, message: 'A bot is already running. Stop it first.', isDemo: demo };
     }
@@ -78,6 +100,22 @@ export async function startDemoExecution(opts?: { allowLive?: boolean; risk?: Ri
         const started = await runPanel.onRunButtonClick(demo ? { demoOnly: true } : undefined);
         if (started !== true) {
             return { ok: false, message: 'Execution did not start: the run panel refused or could not start the bot.', isDemo: demo };
+        }
+        // onRunButtonClick reports a click, not engine startup. If a stop was
+        // still settling, runBot() no-ops while the run panel shows running;
+        // treat that as a real failure so the caller retries instead of
+        // believing the freshly-built signal is trading.
+        if (getRootStore()?.dbot?.is_bot_running !== true) {
+            try {
+                runPanel.stopBot();
+            } catch {
+                // Nothing started, so there is nothing else to reset.
+            }
+            return {
+                ok: false,
+                message: 'Execution did not start: the engine was still stopping. Retry in a moment.',
+                isDemo: demo,
+            };
         }
         const loginid = getClient()?.loginid;
         return {

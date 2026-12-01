@@ -12,7 +12,7 @@ export type RiskSettings = {
     bulk_trades: number;
     /** 1 means off; above 1 multiplies the stake after a loss. */
     martingale: number;
-    /** Consecutive losses before martingale starts; 0 or 1 starts on the first loss. */
+    /** Consecutive losses before the multiplier starts; 1 (default) starts on the first loss. */
     martingale_after_losses: number;
     /** Duration used only when `duration_mode` is manual. */
     duration_ticks: number;
@@ -41,7 +41,7 @@ export const DEFAULT_RISK: RiskSettings = {
     stake: 1,
     bulk_trades: 1,
     martingale: 1,
-    martingale_after_losses: 0,
+    martingale_after_losses: 1,
     duration_ticks: 5,
     duration_mode: 'auto',
     take_profit: 5,

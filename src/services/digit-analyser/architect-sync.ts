@@ -27,7 +27,7 @@ export type ArchitectSignalInput = {
     take_profit?: number;
     /** 1 means off; the architect applies classic martingale above 1. */
     martingale?: number;
-    /** Consecutive losses before martingale starts; 0 starts on the first loss. */
+    /** Consecutive losses before martingale starts; 1 (default) starts on the first loss. */
     martingale_after_losses?: number;
     probability: number;
     probability_low: number;

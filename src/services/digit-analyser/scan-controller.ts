@@ -3462,13 +3462,36 @@ export class ScanAnalyserController {
         // A logic session leaves the market only once it has actually traded and
         // the rule has since broken: the coldest digit joins the winning side,
         // becomes the most appearing digit, or the losing digits materially gain.
-        // It deliberately never fires before the first settlement, so a market
-        // that is still waiting for its entry pattern never stops the bot.
-        if (session && session.method === 'logic' && session.signal && settled > 0) {
+        // The check is scoped to the current segment (trades since the last
+        // rescan): a freshly assigned signal has not traded yet, so evaluating it
+        // against the previous segment's settlement would end the session before
+        // it ever trades. It deliberately never fires before the segment's first
+        // settlement, so a market still waiting for its entry pattern never
+        // stops the bot.
+        if (session && session.method === 'logic' && session.signal && settled - session.rescan_cursor > 0) {
             const snapshot = this.feed.snapshot(session.signal.symbol);
             if (snapshot?.hydrated && snapshot.digits.length >= 200) {
                 const exit = logicExit(snapshot.digits, session.signal.contract, session.signal.target);
                 if (exit.exit) {
+                    // A rescan is already rotating to a fresh market; do not end
+                    // the session that is in the middle of moving on.
+                    if (session.rescanning) return;
+                    const auto = session.auto || this.state.risk.execution_mode === 'automatic';
+                    // An automatic session with auto-rescan rotates to another
+                    // market on a rule break instead of ending the whole session.
+                    // Ending here is what stopped the next generated signal from
+                    // ever trading after the first segment settled.
+                    if (auto && this.state.risk.auto_rescan && !this.stop_requested) {
+                        this.set({
+                            bot: {
+                                ...this.state.bot,
+                                phase: 'CHECKING_LIMITS',
+                                message: `Rule broke (${exit.reason}) Re-scanning for a fresh market…`,
+                            },
+                        });
+                        void this.rescanSession();
+                        return;
+                    }
                     this.endSession(
                         'logic_exit',
                         `RULE EXIT — ${exit.reason} Trading on ${session.signal.symbol} stopped; run a fresh analysis for a new market.`

@@ -22,7 +22,7 @@ export interface DurationRef {
 
 export interface MartingaleRef {
     factor: number;
-    /** Consecutive losses before the multiplier starts; absent/0 starts on the first loss. */
+    /** Consecutive losses before the multiplier starts; absent or 1 (default) starts on the first loss. */
     after_losses?: number;
 }
 

@@ -398,7 +398,7 @@ const RecoveryFields = ({ state }: { state: ScanState }) => {
         <div className='da-recovery' data-testid='martingale-fields'>
             <Switch
                 checked={on}
-                onChange={enabled => scanAnalyser.setRisk({ martingale: enabled ? 2 : 1, ...(enabled ? {} : { martingale_after_losses: 0 }) })}
+                onChange={enabled => scanAnalyser.setRisk({ martingale: enabled ? 2 : 1 })}
                 label={localize('MARTINGALE')}
                 testid='martingale-switch'
                 hint={
@@ -428,7 +428,7 @@ const RecoveryFields = ({ state }: { state: ScanState }) => {
                         max={50}
                         step={1}
                         testid='martingale-after-losses-input'
-                        hint={localize('0 starts on the first loss; N waits for N consecutive losses before multiplying.')}
+                        hint={localize('1 (default) starts on the first loss; a higher N waits for N consecutive losses before multiplying.')}
                         onChange={value => scanAnalyser.setRisk({ martingale_after_losses: Math.round(value) })}
                     />
                 </div>
