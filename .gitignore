@@ -9,3 +9,9 @@ npm-debug.log*
 *.tsbuildinfo
 .DS_Store
 scripts/.cache/
+
+# Local Netlify folder
+.netlify
+
+.vercel
+.env*
