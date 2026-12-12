@@ -56,7 +56,6 @@ export const sanitizeConfig = (input: Partial<AnalyserConfig> | null | undefined
         countdown_ticks: clampInt(source.countdown_ticks, 0, 10, DEFAULT_CONFIG.countdown_ticks),
         auto_lock: typeof source.auto_lock === 'boolean' ? source.auto_lock : DEFAULT_CONFIG.auto_lock,
         demo_execution: typeof source.demo_execution === 'boolean' ? source.demo_execution : DEFAULT_CONFIG.demo_execution,
-        live_execution: typeof source.live_execution === 'boolean' ? source.live_execution : DEFAULT_CONFIG.live_execution,
         architect_sync: typeof source.architect_sync === 'boolean' ? source.architect_sync : DEFAULT_CONFIG.architect_sync,
         architect_autorun:
             typeof source.architect_autorun === 'boolean' ? source.architect_autorun : DEFAULT_CONFIG.architect_autorun,

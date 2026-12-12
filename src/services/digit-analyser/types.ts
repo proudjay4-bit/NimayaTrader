@@ -40,11 +40,9 @@ export type AnalyserConfig = {
     countdown_ticks: number;
     auto_lock: boolean;
     demo_execution: boolean;
-    /** Explicit opt-in for placing locked entries on a real account. */
-    live_execution: boolean;
     /** Build a Blockly bot in the AI Architect whenever a target locks. */
     architect_sync: boolean;
-    /** Start the built bot on the demo account after it is built. */
+    /** Start the built bot on the connected account after it is built. */
     architect_autorun: boolean;
     threshold: DecisionThreshold;
     min_edge: number;
@@ -66,7 +64,6 @@ export const DEFAULT_CONFIG: AnalyserConfig = {
     countdown_ticks: 2,
     auto_lock: true,
     demo_execution: false,
-    live_execution: false,
     architect_sync: true,
     architect_autorun: true,
     threshold: 'conservative',

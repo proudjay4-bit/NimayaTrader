@@ -66,6 +66,16 @@ class APIBase {
     common_store: CommonStore | undefined;
     reconnection_attempts: number = 0;
 
+    // Stable listener references: .bind() creates a new function each call, so the
+    // previous code's removeEventListener never removed anything and every init piled
+    // on another close handler. Several handlers then reacted to one close by each
+    // recreating the connection, tearing down the freshly created CONNECTING socket
+    // and producing an endless "closed before established" reconnect loop.
+    private readonly on_connection_open = () => this.onsocketopen();
+    private readonly on_connection_close = () => this.onsocketclose();
+    private init_promise: Promise<void> | null = null;
+    private pending_force_init = false;
+
     // Constants for timeouts - extracted magic numbers for better maintainability
     private readonly ACTIVE_SYMBOLS_TIMEOUT_MS = 10000; // 10 seconds
     private readonly ENRICHMENT_TIMEOUT_MS = 10000; // 10 seconds
@@ -151,7 +161,30 @@ class APIBase {
         this.reconnectIfNotConnected();
     }
 
-    async init(force_create_connection = false) {
+    async init(force_create_connection = false): Promise<void> {
+        // Coalesce concurrent inits: several triggers (close handler, focus/online
+        // events, OAuth callback, account switch) can overlap, and separate in-flight
+        // inits would otherwise disconnect each other's fresh CONNECTING sockets.
+        if (this.init_promise) {
+            if (!force_create_connection) return this.init_promise;
+
+            // A forced rebuild cannot run mid-flight without killing the in-flight
+            // socket; run it once the current init settles.
+            this.pending_force_init = true;
+            await this.init_promise.catch(() => undefined);
+            if (!this.pending_force_init) return;
+            this.pending_force_init = false;
+            return this.init(true);
+        }
+
+        this.init_promise = this._init(force_create_connection).finally(() => {
+            this.init_promise = null;
+        });
+
+        return this.init_promise;
+    }
+
+    private async _init(force_create_connection: boolean) {
         this.toggleRunButton(true);
 
         if (this.api) {
@@ -163,19 +196,23 @@ class APIBase {
             this.reconnection_attempts = 0;
         }
 
-        if (!this.api || this.api?.connection.readyState !== 1 || force_create_connection) {
-            if (this.api?.connection) {
+        const previous_api = this.api;
+        const previous_connection = previous_api?.connection;
+
+        if (!previous_api || previous_connection?.readyState !== 1 || force_create_connection) {
+            if (previous_connection) {
                 ApiHelpers.disposeInstance();
                 setConnectionStatus(CONNECTION_STATUS.CLOSED);
-                this.api.disconnect();
-                this.api.connection.removeEventListener('open', this.onsocketopen.bind(this));
-                this.api.connection.removeEventListener('close', this.onsocketclose.bind(this));
+                previous_connection.removeEventListener('open', this.on_connection_open);
+                previous_connection.removeEventListener('close', this.on_connection_close);
+                previous_api.disconnect();
             }
 
-            this.api = await generateDerivApiInstance();
+            const api = await generateDerivApiInstance();
+            this.api = api;
 
-            this.api?.connection.addEventListener('open', this.onsocketopen.bind(this));
-            this.api?.connection.addEventListener('close', this.onsocketclose.bind(this));
+            api?.connection.addEventListener('open', this.on_connection_open);
+            api?.connection.addEventListener('close', this.on_connection_close);
 
             // Store the current account ID used for this WebSocket connection
             // This will be used to check if we need to regenerate the connection when the tab becomes active
@@ -235,7 +272,13 @@ class APIBase {
     }
 
     reconnectIfNotConnected = () => {
-        if (this.api?.connection?.readyState && this.api?.connection?.readyState > 1) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+        const ready_state = this.api?.connection?.readyState;
+        // CONNECTING (0) / OPEN (1): nothing to do; never tear down a socket mid-connect.
+        if (ready_state === 0 || ready_state === 1) return;
+
+        if (ready_state && ready_state > 1) {
             this.reconnection_attempts += 1;
 
             if (this.reconnection_attempts >= this.MAX_RECONNECTION_ATTEMPTS) {

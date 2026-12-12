@@ -757,7 +757,6 @@ export class DigitAnalyserController {
             baseline: snapshot?.layers.window ?? 0,
             agreement: snapshot?.agreement ?? 0,
             autorun: config.architect_autorun,
-            allow_live: config.live_execution === true,
             may_stop_running: this.state.architect.status === 'running',
         };
  
@@ -1059,18 +1058,11 @@ export class DigitAnalyserController {
             return;
         }
         this.refreshDemoAccount();
-        const demo = this.state.demo?.is_virtual === true;
-        if (!demo && config.live_execution !== true) {
-            this.rejectExecution(
-                lock,
-                'This is a real account and live trading is off. Turn on live trading in the analyser settings to place this trade, or switch to a demo account for demo execution.'
-            );
-            return;
-        }
         if (!this.authorized) {
-            this.rejectExecution(lock, `You must be logged in to place a ${demo ? 'demo' : 'live'} trade.`);
+            this.rejectExecution(lock, 'You must be logged in to place a trade.');
             return;
         }
+        // Execution always follows the account that is connected.
         await this.executeDemoTrade(lock);
     }
  

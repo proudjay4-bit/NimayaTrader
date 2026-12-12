@@ -18,6 +18,8 @@ export interface AiBlockSpec {
     example: string;
     message0: string;
     args0: any[];
+    message1?: string;
+    args1?: any[];
     output: string | null;
     statement?: boolean;
     handler: string;
@@ -81,7 +83,10 @@ function buildParamsExpression(spec: AiBlockSpec, block: any): string {
             expr = serialize(src.numeric ? (numeric ? Number(raw) : NaN) : raw);
         } else if (src.input) {
             const gen = (window as any).Blockly.JavaScript.javascriptGenerator;
-            expr = gen.valueToCode(block, src.input, gen.ORDER_ATOMIC) || '0';
+            // An empty input must stay undefined: a wired digit may legitimately
+            // be 0, which a "0" fallback would confuse with "not wired".
+            const code = gen.valueToCode(block, src.input, gen.ORDER_ATOMIC);
+            expr = code && code.trim() ? code : 'undefined';
         } else expr = 'undefined';
         parts.push(`${serialize(key)}: ${expr}`);
     }
@@ -89,7 +94,7 @@ function buildParamsExpression(spec: AiBlockSpec, block: any): string {
     return `{ ${parts.join(', ')} }`;
 }
  
-export function registerAiBlock(spec: AiBlockSpec, opts: { persist?: boolean } = {}): boolean {
+export function registerAiBlock(spec: AiBlockSpec, opts: { persist?: boolean; refresh?: boolean } = {}): boolean {
     const Blockly = (window as any).Blockly;
     if (!Blockly?.Blocks) return false;
     if (Blockly.Blocks[spec.type]) return false; // prevent duplicate registration
@@ -111,6 +116,7 @@ export function registerAiBlock(spec: AiBlockSpec, opts: { persist?: boolean } =
             const def: any = {
                 message0: spec.message0,
                 args0: spec.args0,
+                ...(spec.message1 && spec.args1 ? { message1: spec.message1, args1: spec.args1 } : {}),
                 colour: AI_COLOUR,
                 colourSecondary: AI_COLOUR,
                 colourTertiary: AI_COLOUR,
@@ -142,23 +148,27 @@ export function registerAiBlock(spec: AiBlockSpec, opts: { persist?: boolean } =
         if (!persistedSpecs.some(s => s.type === spec.type)) persistedSpecs.push(spec);
         writePersisted();
     }
-    refreshBlockRegistry();
+    // Registry scans instantiate every block, so batch it: bulk registration
+    // refreshes once through its caller instead of once per block.
+    if (opts.refresh !== false) refreshBlockRegistry();
     return true;
 }
  
 export function registerBuiltInAiBlocks() {
     for (const spec of BUILT_IN_SPECS) {
         if (!builtInSpecs.some(s => s.type === spec.type)) builtInSpecs.push(spec);
-        registerAiBlock(spec);
+        registerAiBlock(spec, { refresh: false });
     }
+    refreshBlockRegistry();
 }
  
 export function registerPersistedAiBlocks() {
     for (const spec of readPersisted()) {
         if (isBuiltInType(spec.type)) continue; // built-in registration already defines this block
         if (!persistedSpecs.some(s => s.type === spec.type)) persistedSpecs.push(spec);
-        registerAiBlock(spec);
+        registerAiBlock(spec, { refresh: false });
     }
+    refreshBlockRegistry();
 }
  
 // The agent calls this when a requested capability has no existing block. It
@@ -345,9 +355,12 @@ export const BUILT_IN_SPECS: AiBlockSpec[] = [
         ],
         output: 'Boolean',
         handler: 'entry_digit',
+        message1: 'Digit from %1',
+        args1: [{ type: 'input_value', name: 'VALUE_VAR', check: 'Number' }],
         paramMap: {
             condition: { field: 'CONDITION' },
             value: { field: 'VALUE', numeric: true },
+            value_var: { input: 'VALUE_VAR' },
             scan: { field: 'SCAN' },
         },
         defaults: { CONDITION: 'even', VALUE: 0, SCAN: 'each_trade' },
@@ -388,6 +401,83 @@ export const BUILT_IN_SPECS: AiBlockSpec[] = [
             losses: { field: 'LOSSES', numeric: true },
         },
         defaults: { CONDITION: 'even', VALUE: 0, WINS: 3, LOSSES: 2 },
+        builtIn: true,
+    },
+    {
+        // Promoted from a dynamically created capability to a built-in: saved
+        // bots and fresh page loads must always resolve this block and its
+        // entry_digit_pattern handler without relying on persisted localStorage.
+        type: 'ai_entry_digit_pattern',
+        displayName: 'Entry Point Digit Pattern',
+        description:
+            'Signals entry when the last few ticks contain a digit pattern, such as 2 digits under 7 and 1 at or above 7. Scan each trade rechecks before every purchase; just once locks the entry in after the first match.',
+        purpose: 'Gate entries on a window of recent final digits.',
+        usage:
+            'Connect the Boolean output into an entry condition. UNDER counts digits below THRESHOLD, ABOVE counts digits at-or-above (or strictly above) it across the TICKS window.',
+        example: 'Enter when last 3 digits have 2 under 7 and 1 at or above 7 — scan each trade',
+        message0: 'Enter when last %1 digits: %2 under %3 and %4 %5 — scan %6',
+        args0: [
+            { type: 'field_number', name: 'TICKS', value: 3, min: 2, max: 100, precision: 1 },
+            { type: 'field_number', name: 'UNDER', value: 2, min: 0, max: 100, precision: 1 },
+            { type: 'field_number', name: 'THRESHOLD', value: 7, min: 0, max: 9, precision: 1 },
+            { type: 'field_number', name: 'ABOVE', value: 1, min: 0, max: 100, precision: 1 },
+            {
+                type: 'field_dropdown',
+                name: 'MODE',
+                options: [
+                    ['at or above', 'at_least'],
+                    ['above', 'above'],
+                ],
+            },
+            {
+                type: 'field_dropdown',
+                name: 'SCAN',
+                options: [['each trade', 'each_trade'], ['just once', 'once']],
+            },
+        ],
+        output: 'Boolean',
+        handler: 'entry_digit_pattern',
+        message1: 'Threshold from %1',
+        args1: [{ type: 'input_value', name: 'THRESHOLD_VAR', check: 'Number' }],
+        paramMap: {
+            ticks: { field: 'TICKS', numeric: true },
+            under: { field: 'UNDER', numeric: true },
+            threshold: { field: 'THRESHOLD', numeric: true },
+            threshold_var: { input: 'THRESHOLD_VAR' },
+            above: { field: 'ABOVE', numeric: true },
+            mode: { field: 'MODE' },
+            scan: { field: 'SCAN' },
+        },
+        defaults: { TICKS: 3, UNDER: 2, THRESHOLD: 7, ABOVE: 1, MODE: 'at_least', SCAN: 'each_trade' },
+        builtIn: true,
+    },
+    {
+        // MODE 4 gate: waits for the Over 2 strategy trigger while re-deriving
+        // the 1000-tick statistics on every tick, so a purchase can never fire
+        // on stale conditions.
+        type: 'ai_entry_over2',
+        displayName: 'Over 2 Entry Gate',
+        description:
+            'Signals entry only when the Over 2 strategy is active and its trigger fires: mode one waits until the moving window touches two distinct digits among 0, 1, 2; mode two waits for 3+ consecutive upper ticks (0-4), a lower tick (5-9), then the first return to 0-4. Statistics are revalidated before every trade.',
+        purpose: 'Gate Over 2 purchases on the strategy trigger and live 1000-tick statistics.',
+        usage:
+            'Connect the Boolean output into an entry condition. The handler recomputes the last 1000 digits each tick: at least two of 0, 1, 2 must sit below 10%, the most digit must beat 2 (and be even for mode two), and the second most must beat 2.',
+        example: 'Over 2 entry gate: mode one — scan each trade',
+        message0: 'Over 2 entry gate: %1 — scan each trade',
+        args0: [
+            {
+                type: 'field_dropdown',
+                name: 'MODE',
+                options: [
+                    ['mode one', 'one'],
+                    ['mode two', 'two'],
+                ],
+            },
+        ],
+        output: 'Boolean',
+        handler: 'entry_over2',
+        paramMap: { mode: { field: 'MODE' } },
+        defaults: { MODE: 'one' },
         builtIn: true,
     },
     {
@@ -445,27 +535,30 @@ export const BUILT_IN_SPECS: AiBlockSpec[] = [
             'Buys the same contract N times in one trade cycle, dividing the cycle stake evenly between all copies. Digits cover Over/Under/Matches/Differs/Ends in/Ends out; Higher, Lower, Touch and No touch take a barrier; Stays in and Goes out take low and high barriers.',
         purpose: 'Enter the same contract many times at once.',
         usage:
-            'Place inside Purchase conditions instead of the native Purchase block. Set the number of copies (1-50) and the contract. Each copy receives an equal share of the Trade parameters stake.',
+            'Place inside Purchase conditions instead of the native Purchase block. Set the number of copies (1-50) and the contract. Each copy receives an equal share of the Trade parameters stake. Leave the digit blank to trade the Trade parameters prediction.',
         example: 'Buy 10 Over 1 contracts at once',
-        message0: 'Bulk buy %1 identical contracts: %2 %3 · barrier %4 / %5',
+        message0: 'Bulk buy %1 identical contracts: %2 %3 · barrier %4 / %5 · blank digit = Trade prediction',
         args0: [
             { type: 'field_number', name: 'COUNT', value: 10, min: 1, max: 50, precision: 1 },
             { type: 'field_dropdown', name: 'CONTRACT', options: CONTRACT_DROPDOWN_OPTIONS },
-            { type: 'field_input', name: 'DIGIT', text: '1' },
+            { type: 'field_input', name: 'DIGIT', text: '' },
             { type: 'field_input', name: 'BARRIER', text: '' },
             { type: 'field_input', name: 'BARRIER2', text: '' },
         ],
+        message1: 'Trades per cycle from %1',
+        args1: [{ type: 'input_value', name: 'COUNT_VAR', check: 'Number' }],
         output: null,
         statement: true,
         handler: 'bulk_purchase',
         paramMap: {
             count: { field: 'COUNT', numeric: true },
+            count_var: { input: 'COUNT_VAR' },
             contract: { field: 'CONTRACT' },
             digit: { field: 'DIGIT' },
             barrier: { field: 'BARRIER' },
             barrier2: { field: 'BARRIER2' },
         },
-        defaults: { COUNT: 10, CONTRACT: 'DIGITOVER', DIGIT: '1', BARRIER: '', BARRIER2: '' },
+        defaults: { COUNT: 10, CONTRACT: 'DIGITOVER', DIGIT: '', BARRIER: '', BARRIER2: '' },
         builtIn: true,
     },
 ];

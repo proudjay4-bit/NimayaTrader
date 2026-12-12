@@ -34,12 +34,14 @@ interface LegFields {
  
 const BARRIER_TEXT = /^[+-]?\d+(?:\.\d+)?$/;
  
-// Digit contracts need a digit in range; barrier contracts need a barrier
+// Digit contracts need a digit in range (a blank digit is only allowed where it
+// inherits the Trade parameters prediction); barrier contracts need a barrier
 // (absolute price or signed offset); in/out contracts need both barriers.
 function validateLegFields(
     block: Element,
     fields: LegFields,
-    error: (message: string, blockType?: string) => void
+    error: (message: string, blockType?: string) => void,
+    opts: { digitMayInherit?: boolean } = {}
 ) {
     const type = block.getAttribute('type') ?? '';
     const option = getContractOption(field(block, fields.contract));
@@ -51,7 +53,10 @@ function validateLegFields(
     const barrier = field(block, fields.barrier);
     const barrier2 = field(block, fields.barrier2);
     if (option.param === 'digit') {
-        if (!/^\d$/.test(digit) || Number(digit) < option.min! || Number(digit) > option.max!) {
+        if (digit === '' && opts.digitMayInherit) {
+            // Blank digit inherits the Trade parameters prediction; the trade
+            // options branch cross-checks that prediction exists and is in range.
+        } else if (!/^\d$/.test(digit) || Number(digit) < option.min! || Number(digit) > option.max!) {
             error(`${fields.digit} in ${type} must be a whole digit from ${option.min} to ${option.max} for ${option.label}.`, type);
         }
     } else if (option.param === 'prediction') {
@@ -102,14 +107,15 @@ function numberLiteral(element: Element | undefined, seeds?: Map<string, number>
 
 // Values assigned once to named variables in the trade definition's
 // INITIALIZATION stack, so a limit compared against a variable resolves back to
-// the number the bot was seeded with.
+// the number the bot was seeded with. Entries accumulate in order so a seed
+// copied from an earlier variable (stake from base_stake) also resolves.
 function seedValues(tradeDef: Element | undefined): Map<string, number> {
     const seeds = new Map<string, number>();
     let statement = target(child(tradeDef, 'statement', 'INITIALIZATION'));
     while (statement) {
         if (enabled(statement) && statement.getAttribute('type') === 'variables_set') {
             const name = field(statement, 'VAR');
-            const value = numberLiteral(target(child(statement, 'value', 'VALUE')));
+            const value = numberLiteral(target(child(statement, 'value', 'VALUE')), seeds);
             if (name && value !== undefined) seeds.set(name, value);
         }
         statement = target(child(statement, 'next'));
@@ -167,6 +173,7 @@ export function validateXml(xml: string, risk?: RiskRef): ValidationReport {
         if (root.localName !== 'xml') error('Expected an xml workspace root.');
         const blocks = Array.from(doc.querySelectorAll('block, shadow'));
         if (!blocks.length) error('No blocks found in XML.');
+        const bulkCountValues: Element[] = [];
         for (const block of blocks) {
             const type = block.getAttribute('type');
             if (!type) error('Block missing type attribute.');
@@ -184,6 +191,24 @@ export function validateXml(xml: string, risk?: RiskRef): ValidationReport {
                     }
                 }
             }
+            if (enabled(block) && type === 'ai_entry_digit_pattern') {
+                const ticks = Number(field(block, 'TICKS'));
+                const under = Number(field(block, 'UNDER'));
+                const above = Number(field(block, 'ABOVE'));
+                const threshold = Number(field(block, 'THRESHOLD'));
+                if (!Number.isInteger(ticks) || ticks < 2 || ticks > 100) {
+                    error('TICKS in ai_entry_digit_pattern must be a whole number from 2 to 100.', type);
+                }
+                if (!Number.isInteger(under) || under < 0 || under > ticks) {
+                    error('UNDER in ai_entry_digit_pattern must be a whole number inside the window.', type);
+                }
+                if (!Number.isInteger(above) || above < 0 || above > ticks) {
+                    error('ABOVE in ai_entry_digit_pattern must be a whole number inside the window.', type);
+                }
+                if (!Number.isInteger(threshold) || threshold < 0 || threshold > 9) {
+                    error('THRESHOLD in ai_entry_digit_pattern must be a whole digit from 0 to 9.', type);
+                }
+            }
             if (enabled(block) && type === 'ai_dual_purchase') {
                 validateLegFields(block, { contract: 'CONTRACT_A', digit: 'DIGIT_A', barrier: 'BARRIER_A', barrier2: 'BARRIER2_A' }, error);
                 validateLegFields(block, { contract: 'CONTRACT_B', digit: 'DIGIT_B', barrier: 'BARRIER_B', barrier2: 'BARRIER2_B' }, error);
@@ -193,10 +218,21 @@ export function validateXml(xml: string, risk?: RiskRef): ValidationReport {
                 }
             }
             if (enabled(block) && type === 'ai_bulk_purchase') {
-                validateLegFields(block, { contract: 'CONTRACT', digit: 'DIGIT', barrier: 'BARRIER', barrier2: 'BARRIER2' }, error);
-                const count = field(block, 'COUNT');
-                if (!positive(count) || !Number.isInteger(Number(count)) || Number(count) > 50) {
-                    error('COUNT in ai_bulk_purchase must be a whole number from 1 to 50.', type);
+                validateLegFields(
+                    block,
+                    { contract: 'CONTRACT', digit: 'DIGIT', barrier: 'BARRIER', barrier2: 'BARRIER2' },
+                    error,
+                    { digitMayInherit: true }
+                );
+                const countVar = target(child(block, 'value', 'COUNT_VAR'));
+                if (countVar) {
+                    // Resolve the wired variable against the start seeds below.
+                    bulkCountValues.push(countVar);
+                } else {
+                    const count = field(block, 'COUNT');
+                    if (!positive(count) || !Number.isInteger(Number(count)) || Number(count) > 50) {
+                        error('COUNT in ai_bulk_purchase must be a whole number from 1 to 50.', type);
+                    }
                 }
             }
         }
@@ -231,6 +267,33 @@ export function validateXml(xml: string, risk?: RiskRef): ValidationReport {
 
         const tradeDef = roots.find(b => b.getAttribute('type') === 'trade_definition' && enabled(b));
         if (tradeDef) {
+            const seeded = seedValues(tradeDef);
+            for (const value of bulkCountValues) {
+                const resolved = numberLiteral(value, seeded);
+                if (resolved === undefined || !Number.isInteger(resolved) || resolved < 1 || resolved > 50) {
+                    error('COUNT_VAR in ai_bulk_purchase must read a seeded whole number from 1 to 50.', 'ai_bulk_purchase');
+                }
+            }
+            // Gate and entry blocks may read the seeded prediction variable
+            // instead of a literal digit; validate whatever they resolve to.
+            for (const block of blocks) {
+                if (!enabled(block)) continue;
+                const type = block.getAttribute('type');
+                const inputs: [string, string][] =
+                    type === 'ai_entry_digit_pattern'
+                        ? [['THRESHOLD_VAR', 'THRESHOLD']]
+                        : type === 'ai_entry_digit'
+                          ? [['VALUE_VAR', 'VALUE']]
+                          : [];
+                for (const [input, label] of inputs) {
+                    const wired = target(child(block, 'value', input));
+                    if (!wired) continue;
+                    const resolved = numberLiteral(wired, seeded);
+                    if (resolved === undefined || !Number.isInteger(resolved) || resolved < 0 || resolved > 9) {
+                        error(`${input} in ${type} must read a seeded whole digit from 0 to 9 (${label}).`, type);
+                    }
+                }
+            }
             let market = target(child(tradeDef, 'statement', 'TRADE_OPTIONS'));
             const chain: [string, string[]][] = [
                 ['trade_definition_market', ['MARKET_LIST', 'SUBMARKET_LIST', 'SYMBOL_LIST']],
@@ -240,6 +303,7 @@ export function validateXml(xml: string, risk?: RiskRef): ValidationReport {
                 ['trade_definition_restartbuysell', ['TIME_MACHINE_ENABLED']],
                 ['trade_definition_restartonerror', ['RESTARTONERROR']],
             ];
+            let tradeType = '';
             for (const [type, fields] of chain) {
                 if (!market || market.getAttribute('type') !== type || !enabled(market)) {
                     error(`TRADE_OPTIONS must contain the enabled market chain; expected ${type}.`, type);
@@ -248,14 +312,73 @@ export function validateXml(xml: string, risk?: RiskRef): ValidationReport {
                 for (const name of fields) {
                     if (!field(market, name)) error(`Missing ${name} in ${type}.`, type);
                 }
+                if (type === 'trade_definition_tradetype') tradeType = field(market, 'TRADETYPE_LIST');
                 if (type === 'trade_definition_candleinterval' && !positive(field(market, 'CANDLEINTERVAL_LIST'))) {
                     error('Candle interval must be a positive number.', type);
                 }
                 market = target(child(market, 'next'));
             }
+
+            const validateAmount = (options: Element) => {
+                const value = target(child(options, 'value', 'AMOUNT'));
+                let valid = false;
+                if (value && enabled(value)) {
+                    const valueType = value.getAttribute('type');
+                    if (valueType?.startsWith('math_number')) valid = positive(field(value, 'NUM'));
+                    else if (valueType === 'variables_get') {
+                        // The stake variable must resolve to a positive seeded value
+                        // (possibly copied from base_stake), not just a shadow fallback.
+                        const seededStake = seeded.get(field(value, 'VAR'));
+                        valid = seededStake !== undefined && positive(seededStake);
+                    } else if (valueType === 'ai_reverse_martingale') {
+                        valid = positive(field(value, 'BASE')) && positive(field(value, 'FACTOR'));
+                    }
+                }
+                if (!valid) error('AMOUNT must have a valid positive numeric value (or a verified positive stake initialization).');
+            };
+
+            const validateExits = (options: Element, statementName: string, allowed: string[], label: string) => {
+                const seen = new Set<string>();
+                let exit = target(child(options, 'statement', statementName));
+                while (exit && enabled(exit)) {
+                    const exitType = exit.getAttribute('type') ?? '';
+                    if (!allowed.includes(exitType)) {
+                        error(`${statementName} in the ${label} options contains an unsupported block: ${exitType}.`, exitType);
+                        break;
+                    }
+                    if (seen.has(exitType)) {
+                        error(`${statementName} must not repeat ${exitType}.`, exitType);
+                        break;
+                    }
+                    seen.add(exitType);
+                    const amount = target(child(exit, 'value', 'AMOUNT'));
+                    if (!amount || !enabled(amount) || !amount.getAttribute('type')?.startsWith('math_number') || !positive(field(amount, 'NUM'))) {
+                        error(`${exitType} in ${statementName} must have a positive amount.`, exitType);
+                    }
+                    exit = target(child(exit, 'next'));
+                }
+            };
+
             const options = target(child(tradeDef, 'statement', 'SUBMARKET'));
-            if (!options || options.getAttribute('type') !== 'trade_definition_tradeoptions' || !enabled(options)) {
-                error('SUBMARKET must contain an enabled trade_definition_tradeoptions block.');
+            const expectedType =
+                tradeType === 'multiplier' ? 'trade_definition_multiplier'
+                : tradeType === 'accumulator' ? 'trade_definition_accumulator'
+                : 'trade_definition_tradeoptions';
+            if (!options || options.getAttribute('type') !== expectedType || !enabled(options)) {
+                error(`SUBMARKET must contain an enabled ${expectedType} block.`);
+            } else if (expectedType === 'trade_definition_multiplier') {
+                if (!positive(field(options, 'MULTIPLIERTYPE_LIST')) || !Number.isInteger(Number(field(options, 'MULTIPLIERTYPE_LIST')))) {
+                    error('MULTIPLIERTYPE_LIST must be a positive whole multiplier such as 100.');
+                }
+                validateAmount(options);
+                validateExits(options, 'MULTIPLIER_PARAMS', ['multiplier_take_profit', 'multiplier_stop_loss'], 'multiplier');
+            } else if (expectedType === 'trade_definition_accumulator') {
+                const growth = field(options, 'GROWTHRATE_LIST');
+                if (!positive(growth) || Number(growth) > 1) {
+                    error('GROWTHRATE_LIST must be a positive fraction such as 0.03 for 3%.');
+                }
+                validateAmount(options);
+                validateExits(options, 'ACCUMULATOR_PARAMS', ['accumulator_take_profit'], 'accumulator');
             } else {
                 // Currency is an account-derived field_label and is not serialized by Blockly.
                 for (const name of ['DURATIONTYPE_LIST']) {
@@ -264,34 +387,63 @@ export function validateXml(xml: string, risk?: RiskRef): ValidationReport {
                 if (!['t', 's', 'm', 'h', 'd'].includes(field(options, 'DURATIONTYPE_LIST'))) {
                     error('Trade options contain an invalid duration unit.');
                 }
-                for (const name of ['AMOUNT', 'DURATION']) {
-                    const value = target(child(options, 'value', name));
-                    let valid = false;
-                    if (value && enabled(value)) {
-                        const type = value.getAttribute('type');
-                        if (type?.startsWith('math_number')) valid = positive(field(value, 'NUM'));
-                        else if (name === 'AMOUNT' && type === 'variables_get') {
-                            // Martingale stake must have a positive literal initialization, not just a shadow fallback.
-                            let init = target(child(tradeDef, 'statement', 'INITIALIZATION'));
-                            while (init) {
-                                if (enabled(init) && init.getAttribute('type') === 'variables_set' && field(init, 'VAR') === field(value, 'VAR')) {
-                                    const initialValue = target(child(init, 'value', 'VALUE'));
-                                    valid = !!initialValue && enabled(initialValue) && !!initialValue.getAttribute('type')?.startsWith('math_number') && positive(field(initialValue, 'NUM'));
-                                    break;
-                                }
-                                init = target(child(init, 'next'));
-                            }
-                        } else if (name === 'AMOUNT' && type === 'ai_reverse_martingale') {
-                            valid = positive(field(value, 'BASE')) && positive(field(value, 'FACTOR'));
-                        }
-                    }
-                    if (!valid) error(`${name} must have a valid positive numeric value (or a verified positive stake initialization).`);
+                validateAmount(options);
+                const duration = target(child(options, 'value', 'DURATION'));
+                if (!duration || !enabled(duration) || !duration.getAttribute('type')?.startsWith('math_number') || !positive(field(duration, 'NUM'))) {
+                    error('DURATION must have a valid positive numeric value.');
                 }
-                if (child(options, 'mutation')?.getAttribute('has_prediction') === 'true') {
+
+                const mutation = child(options, 'mutation');
+                const hasFirst = mutation?.getAttribute('has_first_barrier') === 'true';
+                const hasSecond = mutation?.getAttribute('has_second_barrier') === 'true';
+                if (hasSecond && !hasFirst) error('A second barrier requires a first barrier in the trade options.');
+                const barrierChecks: [boolean, string, string][] = [
+                    [hasFirst, 'BARRIEROFFSET', 'BARRIEROFFSETTYPE_LIST'],
+                    [hasSecond, 'SECONDBARRIEROFFSET', 'SECONDBARRIEROFFSETTYPE_LIST'],
+                ];
+                for (const [present, valueName, typeName] of barrierChecks) {
+                    if (!present) continue;
+                    if (!['+', '-', 'absolute'].includes(field(options, typeName))) {
+                        error(`${typeName} must be +, - or absolute.`);
+                    }
+                    const barrier = target(child(options, 'value', valueName));
+                    if (!barrier || !enabled(barrier) || !barrier.getAttribute('type')?.startsWith('math_number') || !positive(field(barrier, 'NUM'))) {
+                        error(`${valueName} must have a positive numeric barrier value.`);
+                    }
+                }
+                if (mutation?.getAttribute('has_prediction') === 'true') {
                     const prediction = target(child(options, 'value', 'PREDICTION'));
-                    const value = field(prediction, 'NUM');
-                    if (!prediction || !enabled(prediction) || !prediction.getAttribute('type')?.startsWith('math_number') || !value || !Number.isInteger(Number(value)) || Number(value) < 0 || Number(value) > 9) {
-                        error('PREDICTION must be an integer from 0 to 9.');
+                    // The prediction may be a seeded variable (the single digit source).
+                    const resolved = numberLiteral(prediction, seeded);
+                    if (!prediction || !enabled(prediction) || resolved === undefined || !Number.isInteger(resolved) || resolved < 0 || resolved > 9) {
+                        error('PREDICTION must be an integer from 0 to 9 (or a seeded variable holding one).');
+                    }
+                }
+                // The bulk block owns the purchases. An explicit DIGIT must equal
+                // the trade options prediction; a blank DIGIT inherits that
+                // prediction, which therefore must be present and in range.
+                const bulk = blocks.find(b => enabled(b) && b.getAttribute('type') === 'ai_bulk_purchase');
+                const bulkDigit = bulk ? field(bulk, 'DIGIT') : '';
+                const bulkOption = bulk ? getContractOption(field(bulk, 'CONTRACT')) : undefined;
+                if (bulk && bulkOption?.param === 'digit') {
+                    const predictionNumber = numberLiteral(target(child(options, 'value', 'PREDICTION')), seeded);
+                    const predictionText = predictionNumber === undefined ? '' : String(predictionNumber);
+                    if (predictionNumber === undefined) {
+                        error(
+                            bulkDigit
+                                ? `Trade options must set PREDICTION to the bulk purchase digit (${bulkDigit}).`
+                                : `Trade options must set PREDICTION: the blank bulk digit inherits it.`,
+                            'ai_bulk_purchase'
+                        );
+                    } else if (bulkDigit && predictionText !== bulkDigit) {
+                        error(`Trade options PREDICTION (${predictionText}) must match the bulk purchase digit (${bulkDigit}).`, 'ai_bulk_purchase');
+                    } else if (!bulkDigit && !Number.isInteger(predictionNumber)) {
+                        error('Trade options PREDICTION must be a whole digit because the bulk purchase inherits it.', 'ai_bulk_purchase');
+                    } else if (!bulkDigit && (predictionNumber < bulkOption.min! || predictionNumber > bulkOption.max!)) {
+                        error(
+                            `Trade options PREDICTION (${predictionText}) must be from ${bulkOption.min} to ${bulkOption.max} for ${bulkOption.label}, which the bulk purchase inherits.`,
+                            'ai_bulk_purchase'
+                        );
                     }
                 }
             }

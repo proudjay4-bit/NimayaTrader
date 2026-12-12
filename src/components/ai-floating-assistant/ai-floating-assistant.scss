@@ -7,6 +7,7 @@
     flex-direction: column;
     align-items: flex-end;
     pointer-events: none;
+    transition: bottom 0.25s ease;
 
     &--beside-architect {
         right: calc(20px + 380px + 16px);
@@ -16,24 +17,25 @@
         pointer-events: auto;
         display: inline-flex;
         align-items: center;
-        gap: 8px;
-        padding: 10px 16px;
-        border: none;
+        gap: 6px;
+        padding: 6px 12px;
+        border: 1px solid rgb(255 255 255 / 28%);
         border-radius: 999px;
-        background: linear-gradient(135deg, #ff444f 0%, #c0192b 100%);
+        background: linear-gradient(135deg, #ff5b67 0%, #d31a32 55%, #a80e24 100%);
         color: #fff;
-        font-size: 1.2rem;
-        font-weight: 700;
-        letter-spacing: 0.04em;
+        font-size: 1rem;
+        font-weight: 800;
+        letter-spacing: 0.06em;
+        text-shadow: 0 1px 1px rgb(0 0 0 / 18%);
         cursor: pointer;
-        box-shadow: 0 6px 20px rgba(192, 25, 43, 0.4);
+        box-shadow: 0 4px 14px rgb(192 25 43 / 35%);
         transition:
             transform 0.15s ease,
             box-shadow 0.15s ease;
 
         &:hover {
             transform: translateY(-2px);
-            box-shadow: 0 10px 26px rgba(192, 25, 43, 0.5);
+            box-shadow: 0 8px 20px rgb(192 25 43 / 45%);
         }
 
         &:active {
@@ -43,11 +45,12 @@
 
     &__label {
         white-space: nowrap;
+        line-height: 1;
     }
 
     &__pulse {
-        width: 8px;
-        height: 8px;
+        width: 6px;
+        height: 6px;
         border-radius: 50%;
         background: #fff;
         box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.7);
@@ -56,8 +59,12 @@
 
     &__panel {
         pointer-events: auto;
+        position: fixed;
+        right: 20px;
+        bottom: 96px;
+        z-index: 900;
         width: min(440px, calc(100vw - 40px));
-        height: min(680px, calc(100vh - 40px));
+        height: min(680px, calc(100vh - 116px));
         display: flex;
         flex-direction: column;
         border-radius: 12px;
@@ -65,6 +72,10 @@
         background: var(--general-main-1, #fff);
         box-shadow: 0 20px 48px rgba(0, 0, 0, 0.24);
         border: 1px solid var(--border-normal, #e6e9e9);
+
+        &--beside-architect {
+            right: calc(20px + 380px + 16px);
+        }
     }
 }
 
@@ -83,15 +94,24 @@
 @media (max-width: 768px) {
     .ai-floating {
         right: 12px;
-        bottom: 12px;
+        bottom: var(--ai-floating-bottom, 10.6rem);
 
         &--beside-architect {
             right: 12px;
         }
 
         &__panel {
-            width: calc(100vw - 24px);
-            height: calc(100vh - 24px);
+            right: 12px;
+            bottom: 8.8rem;
+            /* Compact floating card on phones: the previous sizing filled
+               almost the whole screen. The workspace body scrolls internally. */
+            width: min(420px, calc(100vw - 36px));
+            height: min(540px, 62vh);
+            min-height: 360px;
+
+            &--beside-architect {
+                right: 12px;
+            }
         }
     }
 }

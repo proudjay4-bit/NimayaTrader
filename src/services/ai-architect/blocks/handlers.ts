@@ -386,7 +386,9 @@ interface EntryDigitState {
  
 registerAiHandler('entry_digit', async (engine, params) => {
     const condition = String(params.condition ?? 'even');
-    const value = validDigit(params.value === undefined ? 0 : params.value);
+    // A wired VALUE_VAR (the seeded prediction) wins so the digit lives in one place.
+    const fromVariable = validDigit(params.value_var);
+    const value = Number.isFinite(fromVariable) ? fromVariable : validDigit(params.value === undefined ? 0 : params.value);
     const scan = params.scan === 'once' ? 'once' : 'each_trade';
     const instance = scanInstance(params.blockId);
     const latchable = scan === 'once' && instance !== '' && engine && typeof engine === 'object';
@@ -427,6 +429,221 @@ registerAiHandler('entry_digit', async (engine, params) => {
     return matched;
 });
  
+interface EntryDigitPatternState {
+    ticks: number;
+    under: number;
+    above: number;
+    threshold: number;
+    mode: 'at_least' | 'above';
+    latched: boolean;
+}
+
+const entryDigitPatternSessions = new WeakMap<object, { runs: number; blocks: Map<string, EntryDigitPatternState> }>();
+
+function digitPatternText(state: { ticks: number; under: number; above: number; threshold: number; mode: string }): string {
+    const aboveSide = state.mode === 'above' ? 'above' : 'at or above';
+    return `${state.under} of last ${state.ticks} digits under ${state.threshold}, ${state.above} ${aboveSide} ${state.threshold}`;
+}
+
+registerAiHandler('entry_digit_pattern', async (engine, params) => {
+    const ticks = finiteNumber(params.ticks === undefined ? 3 : params.ticks);
+    const under = finiteNumber(params.under === undefined ? 2 : params.under);
+    const above = finiteNumber(params.above === undefined ? 1 : params.above);
+    // A wired THRESHOLD_VAR (the seeded prediction) wins so the digit lives in one place.
+    const fromVariable = finiteNumber(params.threshold_var);
+    const threshold =
+        Number.isInteger(fromVariable) && fromVariable >= 0 && fromVariable <= 9
+            ? fromVariable
+            : finiteNumber(params.threshold === undefined ? 7 : params.threshold);
+    if (!Number.isInteger(ticks) || ticks < 2 || ticks > 100) {
+        throw new RangeError('Digit pattern window must be a whole number from 2 to 100.');
+    }
+    if (!Number.isInteger(under) || under < 0 || under > ticks) {
+        throw new RangeError('Digit pattern under count must be a whole number inside the window.');
+    }
+    if (!Number.isInteger(above) || above < 0 || above > ticks) {
+        throw new RangeError('Digit pattern above count must be a whole number inside the window.');
+    }
+    if (!Number.isInteger(threshold) || threshold < 0 || threshold > 9) {
+        throw new RangeError('Digit pattern threshold must be a whole digit from 0 to 9.');
+    }
+    const mode: 'at_least' | 'above' = params.mode === 'above' ? 'above' : 'at_least';
+    const scan = params.scan === 'once' ? 'once' : 'each_trade';
+    const instance = scanInstance(params.blockId);
+    const latchable = scan === 'once' && instance !== '' && engine && typeof engine === 'object';
+    const stateParts = { ticks, under, above, threshold, mode };
+
+    let state: EntryDigitPatternState | undefined;
+    if (latchable) {
+        const session = scanSession(entryDigitPatternSessions, engine);
+        state = session.blocks.get(instance);
+        if (
+            !state ||
+            state.ticks !== ticks ||
+            state.under !== under ||
+            state.above !== above ||
+            state.threshold !== threshold ||
+            state.mode !== mode
+        ) {
+            state = { ...stateParts, latched: false };
+            session.blocks.set(instance, state);
+        }
+        if (state.latched) {
+            reportAnalysis(
+                engine,
+                `entry_digit_pattern:${ticks}:${under}:${above}:${threshold}:${mode}:once:${instance}`,
+                `AI digit pattern | ${digitPatternText(stateParts)} entry already locked in — scanning once`
+            );
+            return true;
+        }
+    }
+
+    let digits: number[] = [];
+    if (typeof engine?.getTickHistory === 'function' && typeof engine?.getLastDigitsFromList === 'function') {
+        const quotes = await engine.getTickHistory(ticks);
+        if (Array.isArray(quotes) && quotes.length >= ticks) {
+            digits = engine
+                .getLastDigitsFromList(quotes)
+                .filter((digit: unknown) => Number.isInteger(digit) && (digit as number) >= 0 && (digit as number) <= 9);
+        }
+    }
+    if (digits.length < ticks) return false;
+
+    const underHits = digits.filter(digit => digit < threshold).length;
+    const aboveHits = digits.filter(digit => (mode === 'above' ? digit > threshold : digit >= threshold)).length;
+    const matched = underHits >= under && aboveHits >= above;
+    if (state && matched) state.latched = true;
+    reportAnalysis(
+        engine,
+        `entry_digit_pattern:${ticks}:${under}:${above}:${threshold}:${mode}:${scan}:${instance}`,
+        `AI digit pattern | scan ${scan === 'once' ? 'once' : 'each trade'} | last ${ticks} digits: ${digits.join(' ')} | ${digitPatternText(
+            stateParts
+        )} → ${matched ? `<strong>matched — placing trade</strong>${scan === 'once' ? ' (locked in)' : ''}` : 'no match — waiting'}`
+    );
+    return matched;
+});
+
+// MODE 4 gate: re-derives the exact Over 2 statistics and lane trigger from
+// the live tick stream on every evaluation, so the bot validates immediately
+// before every purchase instead of trusting the scan snapshot.
+const OVER2_GATE_WINDOW = 1000;
+const OVER2_GATE_COLD = [0, 1, 2];
+const OVER2_GATE_FLOOR = 0.1;
+const OVER2_GATE_UPPER_MAX = 4;
+const OVER2_GATE_UPPER_RUN = 3;
+const OVER2_GATE_TOUCH = 5;
+
+interface Over2GateState {
+    mode: 'one' | 'two';
+    /** Mode one: the current cold-touch window already bought; wait for it to clear. */
+    latched: boolean;
+}
+
+const over2GateSessions = new WeakMap<object, { runs: number; blocks: Map<string, Over2GateState> }>();
+
+async function over2GateDigits(engine: any): Promise<number[]> {
+    try {
+        if (typeof engine?.getTickHistory === 'function' && typeof engine?.getLastDigitsFromList === 'function') {
+            const quotes = await engine.getTickHistory(OVER2_GATE_WINDOW);
+            if (Array.isArray(quotes) && quotes.length) {
+                const digits = engine
+                    .getLastDigitsFromList(quotes)
+                    .filter((digit: unknown) => Number.isInteger(digit) && (digit as number) >= 0 && (digit as number) <= 9);
+                if (digits.length >= 30) return digits.slice(-OVER2_GATE_WINDOW);
+            }
+        }
+    } catch {
+        // Fall back to the shared recent-digits reader below.
+    }
+    return recentDigits(engine, OVER2_GATE_WINDOW);
+}
+
+function over2GateRead(digits: number[], mode: 'one' | 'two') {
+    const window = Math.min(digits.length, OVER2_GATE_WINDOW);
+    const counts = new Array(10).fill(0);
+    for (const digit of digits.slice(-window)) counts[digit] += 1;
+    const share = (digit: number) => (window ? counts[digit] / window : 0);
+    const ranked = counts
+        .map((count, digit) => ({ digit, count }))
+        .sort((a, b) => b.count - a.count || a.digit - b.digit);
+    const cold = OVER2_GATE_COLD.filter(digit => share(digit) < OVER2_GATE_FLOOR);
+    const active =
+        window >= 30 &&
+        cold.length >= 2 &&
+        ranked[0].digit > 2 &&
+        ranked[1].digit > 2 &&
+        (mode === 'one' || ranked[0].digit % 2 === 0);
+    const touched = [...new Set(digits.slice(-OVER2_GATE_TOUCH).filter(digit => digit <= 2))].sort((a, b) => a - b);
+    let index = digits.length - 1;
+    let upper = 0;
+    while (index >= 0 && digits[index] <= OVER2_GATE_UPPER_MAX) {
+        upper += 1;
+        index -= 1;
+    }
+    let lower = 0;
+    while (index >= 0 && digits[index] > OVER2_GATE_UPPER_MAX) {
+        lower += 1;
+        index -= 1;
+    }
+    let base = 0;
+    while (index >= 0 && digits[index] <= OVER2_GATE_UPPER_MAX) {
+        base += 1;
+        index -= 1;
+    }
+    // Fires only on the first upper tick after the lower confirmation.
+    const sequenceReady = upper === 1 && lower >= 1 && base >= OVER2_GATE_UPPER_RUN;
+    return { window, share, cold, most: ranked[0].digit, second: ranked[1].digit, active, touched, sequenceReady, upper, lower, base };
+}
+
+registerAiHandler('entry_over2', async (engine, params) => {
+    const mode: 'one' | 'two' = params.mode === 'two' ? 'two' : 'one';
+    const instance = scanInstance(params.blockId);
+    const stateful = instance !== '' && engine && typeof engine === 'object';
+    let state: Over2GateState | undefined;
+    if (stateful) {
+        const session = scanSession(over2GateSessions, engine);
+        state = session.blocks.get(instance);
+        if (!state || state.mode !== mode) {
+            state = { mode, latched: false };
+            session.blocks.set(instance, state);
+        }
+    }
+
+    const digits = await over2GateDigits(engine);
+    const label = mode === 'one' ? 'mode one' : 'mode two';
+    if (digits.length < 30) {
+        reportAnalysis(
+            engine,
+            `entry_over2:${mode}:${instance}`,
+            `AI Over 2 ${label} gate | waiting for at least 30 ticks (${digits.length} available)`
+        );
+        return false;
+    }
+
+    const read = over2GateRead(digits, mode);
+    // Mode one buys on the touch; the latch holds until the moving window
+    // clears so one touch event can never open back-to-back contracts.
+    if (mode === 'one' && state?.latched && read.touched.length < 2) state.latched = false;
+    const trigger = mode === 'one' ? read.touched.length >= 2 && !state?.latched : read.sequenceReady;
+    if (mode === 'one' && trigger && state) state.latched = true;
+
+    const stats = `most ${read.most} (${(read.share(read.most) * 100).toFixed(2)}%), second ${read.second} (${(
+        read.share(read.second) * 100
+    ).toFixed(2)}%), 0/1/2 below 10%: ${read.cold.join(', ') || 'none'} (${read.cold.length}/3)`;
+    const progress =
+        mode === 'one'
+            ? `cold touches in last ${OVER2_GATE_TOUCH} ticks: ${read.touched.join(', ') || 'none'} (${read.touched.length}/2)`
+            : `upper run ${read.upper}, lower run ${read.lower}, prior upper ${read.base} (need 3 upper → 1 lower → return)`;
+    reportAnalysis(
+        engine,
+        `entry_over2:${mode}:${instance}`,
+        `AI Over 2 ${label} gate | stats ${read.active ? 'active' : 'inactive'} | ${stats} | ${progress} → ${
+            read.active && trigger ? '<strong>trigger fired — placing Over 2 trade</strong>' : 'waiting'
+        }`
+    );
+    return read.active && trigger;
+});
+
 interface EntryDigitRescanState {
     condition: string;
     value: number;
@@ -540,8 +757,69 @@ registerAiHandler('entry_digit_rescan', async (engine, params) => {
     return matched;
 });
  
-const BARRIER_PATTERN = /^[+-]?\d+(?:\.\d+)?$/;
-const BULK_LIMIT = 50;
+async function trendStreak(engine: any, count: number, trend: 'rise' | 'fall'): Promise<boolean> {
+    const quotes: unknown[] = await engine.getTickHistory(count + 1);
+    if (!Array.isArray(quotes) || quotes.length < count + 1) return false;
+    for (let index = quotes.length - count; index < quotes.length; index++) {
+        const current = finiteNumber(quotes[index]);
+        const previous = finiteNumber(quotes[index - 1]);
+        if (!Number.isFinite(current) || !Number.isFinite(previous)) return false;
+        if (trend === 'rise' ? current <= previous : current >= previous) return false;
+    }
+    return true;
+}
+
+// Generic evaluator behind user-registered logic blocks. The block carries the
+// rule as flat params, so new blocks need no new code — only a new spec.
+registerAiHandler('custom_condition', async (engine, params) => {
+    const kind = String(params.kind ?? '');
+    const value = finiteNumber(params.value);
+    const streak = Math.min(100, Math.max(1, Math.round(finiteNumber(params.streak ?? 1)) || 1));
+    let matched = false;
+    let detail = '';
+    if (kind === 'digit_equals' || kind === 'parity' || kind === 'digit_over' || kind === 'digit_under') {
+        const digits = await recentDigits(engine, Math.min(streak, 100));
+        const complete = digits.length === Math.min(streak, 100);
+        const test = (digit: number) =>
+            kind === 'digit_equals'
+                ? digit === value
+                : kind === 'parity'
+                  ? digit % 2 === (String(params.parity) === 'odd' ? 1 : 0)
+                  : kind === 'digit_over'
+                    ? digit > value
+                    : digit < value;
+        matched = complete && digits.every(test);
+        detail = `last ${digits.length} digit${digits.length === 1 ? '' : 's'} ${digits.join(' ')} | rule ${kind}${
+            kind === 'parity' ? ` ${String(params.parity)}` : ` ${value}`
+        }`;
+    } else if (kind === 'streak_trend') {
+        const trend = String(params.trend) === 'fall' ? 'fall' : 'rise';
+        matched = await trendStreak(engine, streak, trend);
+        detail = `${streak} consecutive ${trend === 'rise' ? 'rising' : 'falling'} ticks`;
+    } else if (kind === 'profit_at_least') {
+        const profit = finiteNumber(engine.sessionProfit);
+        matched = Number.isFinite(profit) && profit >= value;
+        detail = `session profit ${profit} >= ${value}`;
+    } else if (kind === 'runs_at_least') {
+        const runs = finiteNumber(engine.sessionRuns);
+        matched = Number.isFinite(runs) && runs >= value;
+        detail = `settled runs ${runs} >= ${value}`;
+    } else if (kind === 'balance_at_least' || kind === 'balance_below') {
+        const balance = finiteNumber(await engine.getBalance?.('NUM'));
+        matched = Number.isFinite(balance) && (kind === 'balance_at_least' ? balance >= value : balance < value);
+        detail = `balance ${balance} ${kind === 'balance_at_least' ? '>=' : '<'} ${value}`;
+    }
+    reportAnalysis(
+        engine,
+        `custom_condition:${kind}:${value}:${streak}:${String(params.parity ?? '')}:${String(params.trend ?? '')}:${String(
+            params.blockId ?? ''
+        )}`,
+        `AI custom condition | ${detail || 'rule unknown'} → ${matched ? '<strong>matched — placing trade</strong>' : 'no match — waiting'}`
+    );
+    return matched;
+});
+
+const BARRIER_PATTERN = /^[+-]?\d+(?:\.\d+)?$/;const BULK_LIMIT = 50;
  
 interface AiLeg {
     contract_type: string;
@@ -560,18 +838,32 @@ function barrierText(value: unknown, label: string): string | undefined {
     return text;
 }
  
-// Resolves one purchase leg from the block fields. Digit contracts need their
-// own digit, barrier contracts need a barrier (absolute or offset), and in/out
-// contracts need both barriers.
-function resolveLeg(contract: unknown, digit: unknown, barrier: unknown, barrier2: unknown, label: string): AiLeg {
+// Resolves one purchase leg from the block fields. Digit contracts need a digit
+// (their own field or the inherited Trade parameters prediction), barrier
+// contracts need a barrier (absolute or offset), and in/out contracts need both
+// barriers.
+function resolveLeg(
+    contract: unknown,
+    digit: unknown,
+    barrier: unknown,
+    barrier2: unknown,
+    label: string,
+    inheritPrediction?: number
+): AiLeg {
     const option = getContractOption(contract);
     if (!option) throw new RangeError(`${label} contract must be one of the available contract types.`);
     const leg: AiLeg = { contract_type: option.value };
  
     if (option.param === 'digit') {
-        const prediction = validDigit(digit);
+        const explicit = digit !== undefined && digit !== null && String(digit).trim() !== '';
+        const prediction = explicit ? validDigit(digit) : validDigit(inheritPrediction);
         if (!Number.isFinite(prediction) || prediction < option.min! || prediction > option.max!) {
-            throw new RangeError(`${label} digit must be a whole digit from ${option.min} to ${option.max} for ${option.label}.`);
+            const source = explicit
+                ? ''
+                : ` (the Trade parameters prediction has none; set the digit or the prediction)`;
+            throw new RangeError(
+                `${label} digit must be a whole digit from ${option.min} to ${option.max} for ${option.label}${source}.`
+            );
         }
         leg.prediction = prediction;
     } else if (option.param === 'prediction') {
@@ -642,11 +934,19 @@ registerAiHandler('dual_purchase', async (engine, params) => {
 });
  
 registerAiHandler('bulk_purchase', async (engine, params) => {
-    const count = finiteNumber(params.count === undefined ? 1 : params.count);
+    // A wired COUNT_VAR wins so the cycle size can be edited as a start variable.
+    const fromVariable = finiteNumber(params.count_var);
+    const count =
+        Number.isInteger(fromVariable) && fromVariable >= 1 && fromVariable <= BULK_LIMIT
+            ? fromVariable
+            : finiteNumber(params.count === undefined ? 1 : params.count);
     if (!Number.isInteger(count) || count < 1 || count > BULK_LIMIT) {
         throw new RangeError(`Bulk size must be a whole number from 1 to ${BULK_LIMIT}.`);
     }
-    const leg = resolveLeg(params.contract, params.digit, params.barrier, params.barrier2, 'Bulk');
+    // The Trade parameters prediction is the single source of the digit: a blank
+    // bulk DIGIT inherits it, so the AI only has to input the digit once.
+    const inheritedPrediction = finiteNumber(engine?.tradeOptions?.prediction);
+    const leg = resolveLeg(params.contract, params.digit, params.barrier, params.barrier2, 'Bulk', inheritedPrediction);
     if (typeof engine?.purchaseBulk !== 'function') {
         throw new Error('This bot engine does not support bulk purchases.');
     }

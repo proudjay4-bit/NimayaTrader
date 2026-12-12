@@ -8,6 +8,18 @@
     }
 }
 
+// The vendored dtrader ships its component styles in an async CSS chunk that is
+// injected after this sheet and re-declares the shared tab row with the same
+// specificity. Bump these so the host's compact, left-aligned tab bar keeps
+// winning regardless of which chunk loaded last.
+.main .main__container .dc-tabs__list {
+    justify-content: start;
+}
+
+.main .main__container .dc-tabs__item {
+    width: auto;
+}
+
 .tabs-shadow {
     position: absolute;
     top: 8px;

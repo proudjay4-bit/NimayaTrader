@@ -30,7 +30,7 @@ export interface CapabilityDef {
     handler: string;
     placement: CapabilityPlacement;
     patterns: RegExp[];
-    extractParams: (text: string, ctx: { stake?: number }) => Record<string, number | string>;
+    extractParams: (text: string, ctx: { stake?: number; text?: string }) => Record<string, number | string>;
     buildSpec: (params: Record<string, number | string>) => AiBlockSpec;
 }
  
@@ -39,6 +39,8 @@ function spec(
     shape: {
         message0: string;
         args0: any[];
+        message1?: string;
+        args1?: any[];
         output: string | null;
         statement?: boolean;
         paramMap: Record<string, any>;
@@ -57,6 +59,8 @@ function spec(
         example: def.displayName,
         message0: shape.message0,
         args0: shape.args0,
+        message1: shape.message1,
+        args1: shape.args1,
         output: shape.output,
         statement: shape.statement,
         handler: def.handler,
@@ -275,12 +279,133 @@ export const CAPABILITY_CATALOG: CapabilityDef[] = [
                     },
                 ],
                 output: 'Boolean',
+                message1: 'Digit from %1',
+                args1: [{ type: 'input_value', name: 'VALUE_VAR', check: 'Number' }],
                 paramMap: {
                     condition: { field: 'CONDITION' },
                     value: { field: 'VALUE', numeric: true },
+                    value_var: { input: 'VALUE_VAR' },
                     scan: { field: 'SCAN' },
                 },
                 defaults: { CONDITION: condition, VALUE: value, SCAN: scan },
+            });
+        },
+    },
+    {
+        slug: 'entry_digit_pattern',
+        displayName: 'Entry Point Digit Pattern',
+        description:
+            'Signals entry when the last few ticks contain a digit pattern, such as 2 digits under 7 and 1 at or above 7, rechecking before every trade or only until the first match.',
+        handler: 'entry_digit_pattern',
+        placement: 'entry_gate',
+        patterns: [
+            /\b(?:wait(?:s|ing)?|enters?)\s+(?:for|until)\b[^.!?\n]{0,80}?\b(?:digits?|ticks?)\b[^.!?\n]{0,60}?(?=\s*(?:\band\s+(?:then\s+)?(?:buy|take|purchase|place|run|execute|open|trade)\b|,\s*(?:stake|take|stop|duration|with|and)\b|[.;]|$))/i,
+            /\b\d{1,2}\s*(?:of\s+the\s+)?(?:last\s+)?(?:digits?|ticks?)\b[^.!?\n]{0,80}?\b(?:under|below)\s*\d\b[^.!?\n]{0,40}?\b(?:above|over)\b(?:\s*\d)?/i,
+        ],
+        extractParams: (text, ctx) => {
+            const under = num(
+                text,
+                [
+                    /(\d{1,2})\s*(?:of\s+the\s+)?(?:last\s+)?(?:digits?|ticks?)\b[^\n]{0,20}?\b(?:under|below)\s*\d/i,
+                    /(\d{1,2})[^\d,.;]{0,20}\b(?:under|below)\s*\d/i,
+                ],
+                2
+            );
+            // The above-count clause can sit past the next capability match, so
+            // fall back to the whole request when the slice misses it.
+            const aboveText = /(\d{1,2})\s*(?:digits?\s+)?(?:above|over|at\s+or\s+above)\b/i.test(text)
+                ? text
+                : ctx.text ?? text;
+            const above = num(aboveText, [/(\d{1,2})\s*(?:digits?\s+)?(?:above|over|at\s+or\s+above)\b/i], 1);
+            const threshold = num(text, [/(?:under|below)\s*(\d)\b/i], 7);
+            const explicitTicks = num(text, [/(?:last|recent|past)\s+(\d{1,2})\s*(?:digits?|ticks?)/i], NaN);
+            const windowSize = Number.isFinite(explicitTicks) ? explicitTicks : under + above;
+            const ticks = Math.min(100, Math.max(2, Math.round(windowSize)));
+            return {
+                ticks,
+                under: Math.min(ticks, Math.max(0, Math.round(under))),
+                above: Math.min(ticks, Math.max(0, Math.round(above))),
+                threshold: Math.min(9, Math.max(0, Math.round(threshold))),
+                mode: /(?:above|over)\s*\d\b/i.test(aboveText) ? 'above' : 'at_least',
+                scan: scanMode(text),
+            };
+        },
+        buildSpec(params) {
+            const ticks = Math.min(100, Math.max(2, Math.round(Number(params.ticks ?? 3))));
+            const under = Math.min(ticks, Math.max(0, Math.round(Number(params.under ?? 2))));
+            const above = Math.min(ticks, Math.max(0, Math.round(Number(params.above ?? 1))));
+            const threshold = Math.min(9, Math.max(0, Math.round(Number(params.threshold ?? 7))));
+            const mode = params.mode === 'above' ? 'above' : 'at_least';
+            const scan = params.scan === 'once' ? 'once' : 'each_trade';
+            return spec(this, {
+                message0: 'Enter when last %1 digits: %2 under %3 and %4 %5 — scan %6',
+                args0: [
+                    { type: 'field_number', name: 'TICKS', value: ticks, min: 2, max: 100, precision: 1 },
+                    { type: 'field_number', name: 'UNDER', value: under, min: 0, max: 100, precision: 1 },
+                    { type: 'field_number', name: 'THRESHOLD', value: threshold, min: 0, max: 9, precision: 1 },
+                    { type: 'field_number', name: 'ABOVE', value: above, min: 0, max: 100, precision: 1 },
+                    {
+                        type: 'field_dropdown',
+                        name: 'MODE',
+                        options: [
+                            ['at or above', 'at_least'],
+                            ['above', 'above'],
+                        ],
+                    },
+                    {
+                        type: 'field_dropdown',
+                        name: 'SCAN',
+                        options: [['each trade', 'each_trade'], ['just once', 'once']],
+                    },
+                ],
+                output: 'Boolean',
+                message1: 'Threshold from %1',
+                args1: [{ type: 'input_value', name: 'THRESHOLD_VAR', check: 'Number' }],
+                paramMap: {
+                    ticks: { field: 'TICKS', numeric: true },
+                    under: { field: 'UNDER', numeric: true },
+                    threshold: { field: 'THRESHOLD', numeric: true },
+                    threshold_var: { input: 'THRESHOLD_VAR' },
+                    above: { field: 'ABOVE', numeric: true },
+                    mode: { field: 'MODE' },
+                    scan: { field: 'SCAN' },
+                },
+                defaults: { TICKS: ticks, UNDER: under, THRESHOLD: threshold, ABOVE: above, MODE: mode, SCAN: scan },
+            });
+        },
+    },
+    {
+        slug: 'entry_over2',
+        displayName: 'Entry Point Over 2 Gate',
+        description:
+            'Waits for the Over 2 strategy trigger (cold-digit touch for mode one, upper-lower-return sequence for mode two) while revalidating the last 1000 ticks before every trade.',
+        handler: 'entry_over2',
+        placement: 'entry_gate',
+        patterns: [
+            /\bentry\s*gate\s*(?:for\s*)?over\s*2\s*(?:mode|strategy)\s*(?:one|two|1|2|first|second)\b/i,
+            /\bover\s*2\s*(?:entry\s*)?(?:mode|strategy)\s*(?:one|two|1|2|first|second)\b/i,
+        ],
+        extractParams: text => ({
+            // Read the mode word only, so the "Over 2" barrier never reads as mode two.
+            mode: /\b(?:mode|strategy)\s+(?:two|2|second)\b/i.test(text) ? 'two' : 'one',
+        }),
+        buildSpec(params) {
+            const mode = params.mode === 'two' ? 'two' : 'one';
+            return spec(this, {
+                message0: 'Over 2 entry gate: %1 — scan each trade',
+                args0: [
+                    {
+                        type: 'field_dropdown',
+                        name: 'MODE',
+                        options: [
+                            ['mode one', 'one'],
+                            ['mode two', 'two'],
+                        ],
+                    },
+                ],
+                output: 'Boolean',
+                paramMap: { mode: { field: 'MODE' } },
+                defaults: { MODE: mode },
             });
         },
     },
@@ -383,29 +508,37 @@ export const CAPABILITY_CATALOG: CapabilityDef[] = [
         patterns: [
             /\bbulk\b/i,
             /\bbatch\b/i,
+            /\b\d{1,2}\s+(?:identical|the\s+same)\b[^.!?\n]{0,20}\b(?:contracts?|trades?|copies)\b/i,
+            /\b(?:multiple|several|many)\s+(?:identical|the\s+same)\b[^.!?\n]{0,25}\b(?:contracts?|trades?|copies)\b/i,
+            /\bconfigurable\s+(?:bulk\s+|trade\s+)?(?:count|number)\b/i,
+            /\b(?:execute|place|run)\s+identical\s+(?:contracts?|trades?|copies)\b/i,
             /\b(?:buy|purchase|place)\s+\d{1,2}\s*(?:x|copies|contracts?|trades?)\b/i,
             /\b\d{1,2}\s*(?:x|copies)\b/i,
         ],
         extractParams: text => {
-            const count = num(
+            const explicit = num(
                 text,
                 [
                     /\bbulk(?:\s+trades?)?\s*(?:of|:|=|size)?\s*(\d{1,2})/i,
-                    /(\d{1,2})\s*(?:x|times|copies|contracts?|trades?)\b/i,
-                    /(\d{1,2})/,
+                    /(?:buy|purchase|place|run|execute)\s+(\d{1,2})\s*(?:x|times|copies|contracts?|trades?)\b/i,
+                    /(\d{1,2})\s+(?:identical|the\s+same)\b/i,
+                    /(\d{1,2})\s*x\b/i,
                 ],
-                1
+                NaN
             );
+            const count = Number.isFinite(explicit) ? explicit : /\b(?:multiple|several|many)\b/i.test(text) ? 4 : 1;
             return { count: Math.min(50, Math.max(1, Math.round(count))) };
         },
         buildSpec(params) {
             const count = Math.min(50, Math.max(1, Math.round(Number(params.count ?? 1))));
             const contract = getContractOption(params.contract) ? String(params.contract) : 'DIGITOVER';
-            const digit = String(params.digit ?? '1');
+            // Blank by default: the bulk leg inherits the Trade parameters
+            // prediction, which is the single place the digit is entered.
+            const digit = String(params.digit ?? '');
             const barrier = String(params.barrier ?? '');
             const barrier2 = String(params.barrier2 ?? '');
             return spec(this, {
-                message0: 'Bulk buy %1 identical contracts: %2 %3 · barrier %4 / %5',
+                message0: 'Bulk buy %1 identical contracts: %2 %3 · barrier %4 / %5 · blank digit = Trade prediction',
                 args0: [
                     { type: 'field_number', name: 'COUNT', value: count, min: 1, max: 50, precision: 1 },
                     { type: 'field_dropdown', name: 'CONTRACT', options: CONTRACT_DROPDOWN_OPTIONS },
@@ -413,10 +546,13 @@ export const CAPABILITY_CATALOG: CapabilityDef[] = [
                     { type: 'field_input', name: 'BARRIER', text: barrier },
                     { type: 'field_input', name: 'BARRIER2', text: barrier2 },
                 ],
+                message1: 'Trades per cycle from %1',
+                args1: [{ type: 'input_value', name: 'COUNT_VAR', check: 'Number' }],
                 output: null,
                 statement: true,
                 paramMap: {
                     count: { field: 'COUNT', numeric: true },
+                    count_var: { input: 'COUNT_VAR' },
                     contract: { field: 'CONTRACT' },
                     digit: { field: 'DIGIT' },
                     barrier: { field: 'BARRIER' },
@@ -454,11 +590,44 @@ export function normalizeStrategyCapabilities(ir: StrategyIR): StrategyIR {
         if (risk[key] !== undefined) capabilities.set(slug, { slug, params: { [param]: risk[key]! } });
         else if (capabilities.has(slug)) risk[key] = Number(capabilities.get(slug)!.params[param]);
     }
+    // A hedged strategy buys both twin legs in one cycle; the dual purchase block
+    // owns that purchase, with each leg's own digit and barriers.
+    if (ir.hedge && ir.contract) {
+        const leg = (contract: typeof ir.contract, side: 'a' | 'b') => ({
+            [`contract_${side}`]: contract!.contractType,
+            [`digit_${side}`]: contract!.prediction,
+            [`barrier_${side}`]: contract!.barrier,
+            [`barrier2_${side}`]: contract!.secondBarrier,
+        });
+        capabilities.set('dual_purchase', {
+            slug: 'dual_purchase',
+            params: { ...leg(ir.contract, 'a'), ...leg(ir.hedge.counterpart, 'b'), split: 50 },
+        });
+    }
     return { ...ir, risk, capabilities: [...capabilities.values()] };
 }
  
 export function getCapabilityDef(slug: string): CapabilityDef | undefined {
     return CAPABILITY_CATALOG.find(c => c.slug === slug);
+}
+
+// Every generated bot carries the classic safety scaffold: stake (required),
+// classic martingale, take profit and stop loss. Values are editable at runtime
+// through the seeded variables; explicit user requests win over these defaults.
+export const DEFAULT_RISK_SCAFFOLD = { takeProfit: 10, stopLoss: 10, martingaleFactor: 2 };
+
+const NO_MARTINGALE_TRADE_TYPES = new Set(['multiplier', 'accumulator']);
+
+export function withDefaultRiskScaffold(ir: StrategyIR): StrategyIR {
+    const risk: RiskRef = { ...ir.risk };
+    if (risk.takeProfit === undefined) risk.takeProfit = DEFAULT_RISK_SCAFFOLD.takeProfit;
+    if (risk.stopLoss === undefined) risk.stopLoss = DEFAULT_RISK_SCAFFOLD.stopLoss;
+    const martingale =
+        ir.martingale ??
+        (NO_MARTINGALE_TRADE_TYPES.has(ir.contract?.tradeType ?? '')
+            ? undefined
+            : { factor: DEFAULT_RISK_SCAFFOLD.martingaleFactor });
+    return normalizeStrategyCapabilities({ ...ir, risk, martingale });
 }
 
 /**
@@ -491,7 +660,21 @@ export function extractCapabilities(text: string, ctx: { stake?: number } = {}):
     for (let i = 0; i < located.length; i++) {
         const { def, index } = located[i];
         const end = i + 1 < located.length ? located[i + 1].index : text.length;
-        found.push({ slug: def.slug, params: def.extractParams(text.slice(index, end), ctx) });
+        found.push({ slug: def.slug, params: def.extractParams(text.slice(index, end), { ...ctx, text }) });
     }
     return found;
+}
+
+// Blank out entry-gate phrases before the parser reads trade parameters, so
+// gate wording such as "2 digits under 7 and 1 above" cannot become the traded
+// contract, prediction or a hedge leg.
+export function maskEntryGateText(text: string): string {
+    let masked = text;
+    for (const def of CAPABILITY_CATALOG) {
+        if (def.placement !== 'entry_gate') continue;
+        for (const re of def.patterns) {
+            masked = masked.replace(new RegExp(re.source, 'gi'), ' ');
+        }
+    }
+    return masked;
 }

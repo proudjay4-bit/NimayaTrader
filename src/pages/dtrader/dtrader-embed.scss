@@ -1,0 +1,209 @@
+/* The vendored dtrader is built as a standalone page (100vh everywhere), but in the
+   host it sits inside the tab area between the header/tab bar and the bot drawer.
+   .dtrader-embed gets an explicit measured height, so replace the vh-based sizing
+   with 100% of that box. */
+
+/* The trader's standalone entry loads its color tokens; the embed mounts the app
+   directly, so pull them in here. They resolve against the host body's
+   .theme--light/.theme--dark class, keeping flyouts and reports readable in both. */
+@import '../../../vendor/dtrader/packages/shared/src/styles/themes.scss';
+
+.dtrader-embed {
+    /* The host renders tabs content as a flex row; without an explicit width
+       the embed shrink-to-fits its route content, leaving dead space next to
+       narrower pages like Reports. */
+    width: 100%;
+    overflow: hidden;
+    position: relative;
+
+    .dtrader-host-error {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 1.2rem;
+        padding: 4.8rem 2.4rem;
+        color: var(--text-general);
+        text-align: center;
+
+        button {
+            padding: 0.8rem 2.4rem;
+            border: none;
+            border-radius: 0.8rem;
+            background-color: var(--button-primary-default, #ff444f);
+            color: #fff;
+            cursor: pointer;
+
+            &:hover {
+                opacity: 0.85;
+            }
+        }
+    }
+
+    /* The host page already owns branding and authentication: its header shows
+       the single Log in / Sign up pair. The trader's own mobile chrome repeats
+       them — a header with the Deriv Trader logo plus auth buttons, and a fixed
+       Home / Trade / Menu bottom bar — so drop both and reclaim the space they
+       reserve (header offset, bottom-nav reservations on fixed footers). */
+    .header,
+    .bottom-nav-container {
+        display: none !important;
+    }
+
+    .app-contents {
+        height: 100% !important;
+    }
+
+    @media screen and (max-width: 600px) {
+        .app-contents {
+            margin-top: 0 !important;
+            margin-block-start: 0 !important;
+            /* The host's mobile Run/Stop bar is fixed to the bottom of the
+               viewport; keep the trader's own area above it. */
+            height: calc(100% - 6.2rem) !important;
+        }
+
+        .trade-params__container,
+        .contract-details-footer--container {
+            /* Sit above the host Run/Stop bar and the bot drawer's pull
+               handle, so neither is covered. */
+            bottom: 9.8rem !important;
+        }
+
+        /* The parameters row is a horizontal scroller by default, which cuts
+           the stake field off at the right edge. Wrap it so every field is
+           visible: the direction control spans the row, the fields share the
+           next one. */
+        .trade-params__options-wrapper--horizontal {
+            flex-wrap: wrap !important;
+            overflow-x: visible !important;
+
+            > * {
+                flex: 1 1 calc(50% - 0.4rem) !important;
+                width: auto !important;
+                min-width: 0 !important;
+            }
+
+            > :first-child {
+                flex-basis: 100% !important;
+            }
+        }
+
+        /* The vendor caps this wrapper at 104px; the wrapped row is taller and
+           pushed the "Allow equals" row under the Buy button. Let it grow. */
+        .trade-params__options-wrapper--minimized {
+            max-height: none !important;
+        }
+
+        /* The mobile chart keeps its internals in a z-index 99 context, which
+           paints over the taller purchase sheet. Cap the chart's own stacking
+           so the sheet and its fields stay on top. */
+        .smartcharts-mobile {
+            z-index: 1 !important;
+        }
+
+        .vanilla-trade-chart {
+            height: 100% !important;
+        }
+    }
+
+    /* The bot drawer opens over the tab area; drop the purchase sheet so the
+       Summary / Transactions / Journal panel stays fully usable. */
+    body:has(.run-panel__container--mobile) & {
+        .trade-params__container,
+        .contract-details-footer--container {
+            display: none !important;
+        }
+    }
+
+    @media screen and (min-width: 769px) {
+        .app-contents,
+        .dc-themed-scrollbars {
+            height: 100% !important;
+        }
+
+        .app-shell,
+        .app-shell__main-content {
+            height: 100%;
+        }
+
+        .trade {
+            height: 100%;
+            width: 100%;
+        }
+
+        .trade__trade-types {
+            /* The account header was removed (the host owns accounts), so the
+               type row takes the full header width. */
+            width: 100%;
+        }
+
+        .trade__grid {
+            height: calc(100% - 6.5rem);
+        }
+
+        .trade-container {
+            height: 100%;
+        }
+
+        /* The positions flyout normally covers the whole viewport from the page
+           top; inside the embed it belongs to the trader's own box, below the
+           host header, and needs an opaque surface so the chart never shows
+           through behind its text. */
+        .dc-flyout {
+            position: absolute;
+            top: 0;
+            left: 0;
+            height: 100%;
+            background-color: var(--general-main-1);
+            border-right: 1px solid var(--border-normal);
+            color: var(--text-general);
+            box-shadow: 0.4rem 0 1.6rem rgba(0, 0, 0, 0.16);
+        }
+
+        /* Opening a panel must not push features out of sight: let the type
+           chips wrap instead of clipping inside a narrow scroll strip, and let
+           the grid take the remaining height. */
+        .trade--flyout-open {
+            .trade__header {
+                height: auto;
+                min-height: 6.5rem;
+                flex-wrap: wrap;
+                row-gap: 0.8rem;
+                padding-top: 0.8rem;
+                padding-bottom: 0.8rem;
+            }
+
+            .trade__trade-types {
+                flex: 1 1 auto;
+                width: auto;
+                min-width: 0;
+                min-height: 0;
+                flex-wrap: wrap;
+                row-gap: 0.8rem;
+                padding-right: 0;
+                white-space: normal;
+                overflow: visible;
+            }
+
+            .trade__grid {
+                flex: 1 1 auto;
+                height: auto;
+                min-height: 0;
+            }
+        }
+
+        /* Reports renders as an in-place overlay here, so it needs its own
+           surface instead of inheriting a transparent background. */
+        .reports,
+        .reports-page-wrapper,
+        .dc-page-overlay {
+            background-color: var(--general-main-1);
+        }
+
+        .dc-page-overlay__header {
+            background-color: var(--general-section-2);
+            border-bottom: 1px solid var(--border-normal);
+        }
+    }
+}
+

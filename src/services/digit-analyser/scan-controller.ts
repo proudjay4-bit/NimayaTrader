@@ -3,10 +3,12 @@ import { isBotRunning, stopExecution } from '@/services/ai-architect/execution/c
 import { onRiskStop, type RiskStopNotice } from '@/services/ai-architect/execution/risk-notifications';
 import { marketRefFromInfo, syncArchitectSignal } from './architect-sync';
 import { digitAnalyser, type AnalyserApi } from './controller';
+import { buildDecision, withReplayOutcome, type Decision } from './decision';
 import { extractLastDigit } from './digits';
 import {
     assessMarketHistory,
     extractDigits,
+    isFastTickMarket,
     summariseScanData,
     type MarketDataReport,
     type ScanDataSummary,
@@ -20,21 +22,30 @@ import {
 } from './ensemble';
 import {
     defaultLogicSettings,
+    differsEntryCheck,
     evaluateLogicMarket,
     fuseWithRuleEvidence,
+    isDigitStatsRule,
     logicExit,
+    matchesEntryCheck,
+    over2EntryCheck,
+    over2SelectionFlags,
     sanitizeLogicSettings,
     type LogicSettings,
+    type Over2LaneId,
+    type Over2Selection,
 } from './logic';
 import { analyseReversion, type ReversionReport } from './mean-reversion';
 import { replayCandidate, type ReplayReport } from './replay';
-import { DEFAULT_RISK, effectiveDuration, validateRisk, type RiskCheck, type RiskSettings } from './risk';
+import { DEFAULT_RISK, effectiveDuration, recoveryStake, validateRisk, type RiskCheck, type RiskSettings } from './risk';
 import {
     attachEdgeSignificance,
     classifyCandidate,
+    DEFAULT_GATE,
     evaluateMarket,
     familySummaries,
     hasTargets,
+    isGroupFamily,
     matchesTargets,
     rankCandidates,
     scansEveryDigit,
@@ -85,10 +96,20 @@ const classifySignal = (candidate: ScanCandidate, ensemble: EnsembleReport | nul
         candidate.probability > candidate.break_even &&
         candidate.expected_value !== null &&
         candidate.expected_value > 0;
+    // The rule engine validates its own clauses, but it must still clear the
+    // same sample and reliability minimums as the ensemble: a rule that held
+    // over 70 freshly streamed ticks is not a validated edge and would
+    // otherwise be crowned best and then refused by the risk gate, leaving
+    // RUN BOT permanently blocked.
+    const sample_clears = candidate.sample_size >= DEFAULT_GATE.min_samples;
+    const reliability_clears = candidate.reliability >= DEFAULT_GATE.min_reliability;
+    // The top-two and MODE 3 Matches rules are decided by the digits' own
+    // percentages; the payout quote must not downgrade or refuse them.
+    const stats_rule = isDigitStatsRule(evidence.mode);
     const tier: QualityTier =
-        evidence.validated && priced_edge_clears
+        evidence.validated && (stats_rule || priced_edge_clears) && sample_clears && reliability_clears
             ? 'validated'
-            : candidate.priced
+            : candidate.priced || stats_rule
               ? 'estimated'
               : 'unpriced';
     const quality_reasons = evidence.validated
@@ -149,8 +170,59 @@ const PREFERRED = ['1HZ10V', '1HZ25V', '1HZ50V', '1HZ75V', '1HZ100V', 'R_10', 'R
  
 export type FlowView = 'dashboard' | 'scanning' | 'results' | 'running';
  
-/** AI analysis is the live model; logic analysis is the rule engine (next). */
-export type AnalysisMethod = 'ai' | 'logic';
+/**
+ * AI analysis is the live ensemble model; logic analysis is the rule engine;
+ * MODE 2 is the rule engine fixed to the Even/Odd parity group contracts;
+ * MODE 3 is the Matches gap rule on every market measured to tick fast enough;
+ * MODE 4 is the two Over 2 strategies (statistical and sequence);
+ * MODE 5 is the independent Reset Call / Reset Put trend strategy, run by its
+ * own controller and rendered by the same workspace.
+ */
+export type AnalysisMethod = 'ai' | 'logic' | 'parity' | 'matches' | 'over2' | 'reset';
+
+/** MODE 2 scans the Even and Odd group contracts only. */
+export const PARITY_TARGETS: ScanTargets = { DIGITEVEN: 'all', DIGITODD: 'all' };
+
+/** MODE 3 analyses the Matches gap rule and the two Differs pair lanes. */
+export const MATCHES_TARGETS: ScanTargets = { DIGITMATCH: 'all', DIGITDIFF: 'all' };
+
+/** MODE 4 analyses Over 2 only: barrier 2 on both strategy lanes. */
+export const OVER2_TARGETS: ScanTargets = { DIGITOVER: 2 };
+
+/** The engine scope actually used for a method, whatever the dashboard pins. */
+const engineScopeFor = (
+    method: AnalysisMethod,
+    family: FamilyScope,
+    targets: ScanTargets,
+    logic: LogicSettings
+): { family: FamilyScope; targets: ScanTargets; logic: LogicSettings } => {
+    if (method === 'parity') return { family: 'ALL', targets: PARITY_TARGETS, logic };
+    if (method === 'matches') {
+        // MODE 3 runs the selected strategies only: Matches gap, Differs pair,
+        // or both. At least one is guaranteed by the settings setter.
+        const matches = logic.matches_on;
+        const differs = logic.differs_on;
+        const targets: ScanTargets = {};
+        if (matches || !differs) targets.DIGITMATCH = 'all';
+        if (differs || !matches) targets.DIGITDIFF = 'all';
+        return {
+            family: 'ALL',
+            targets,
+            logic: {
+                ...logic,
+                DIGITMATCH: 'matches_gap',
+                DIGITDIFF: 'differs_pairs',
+                digits: { ...logic.digits, DIGITMATCH: [], DIGITDIFF: [] },
+            },
+        };
+    }
+    if (method === 'over2') {
+        return { family: 'ALL', targets: OVER2_TARGETS, logic: { ...logic, over2: true } };
+    }
+    // Other methods follow the dashboard's own pins. MODE 5 (reset) is
+    // evaluated by ResetAnalyserController and never reaches the digit engine.
+    return { family, targets, logic };
+};
  
 /**
  * Which digit markets a scan may cover. Flat indices are the R_* volatility
@@ -183,6 +255,21 @@ export const marketInScope = (symbol: string, scope: MarketScope): boolean => {
             return true;
     }
 };
+
+/**
+ * True while the top-two Matches rule owns the scan. That rule is measured on
+ * 1-second market speed, so the universe is restricted to 1HZ* symbols.
+ */
+const topTwoMatchesOnly = (
+    method: AnalysisMethod,
+    family: FamilyScope,
+    logic: LogicSettings,
+    targets: ScanTargets
+): boolean => {
+    if (method !== 'logic' || logic.DIGITMATCH !== 'top_two') return false;
+    if (family === 'DIGITMATCH') return true;
+    return family === 'ALL' && (!hasTargets(targets) || targets.DIGITMATCH !== undefined);
+};
  
 export type ScanProgress = {
     stage: number;
@@ -214,7 +301,8 @@ export type QuoteFailureKind =
 export type QuoteFailure = {
     symbol: string;
     contract: DigitContract;
-    target: number;
+    /** Barrier digit; null for Even and Odd, which have no digit barrier. */
+    target: number | null;
     /** Deriv error code, when the broker sent one. */
     code: string | null;
     message: string;
@@ -274,6 +362,8 @@ export type ScanResult = {
     reversion: ReversionReport | null;
     replay: ReplayReport | null;
     no_signal: string | null;
+    /** The engine's verdict with the checks behind it; NO_TRADE is explicit. */
+    decision: Decision;
     elapsed_ms: number;
     quotes: number;
     quote_failures: number;
@@ -311,7 +401,8 @@ export type BotSignal = {
     symbol: string;
     market_name: string;
     contract: DigitContract;
-    target: number;
+    /** Barrier digit; null for Even and Odd, which have no digit barrier. */
+    target: number | null;
     label: string;
     direction: string;
     /**
@@ -319,6 +410,8 @@ export type BotSignal = {
      * off and no gate was built into the bot.
      */
     entry_digit: number | null;
+    /** MODE 4 Over 2 strategy the bot was built with; null outside MODE 4. */
+    over2_mode: Over2LaneId | null;
     /** Contract duration the bot builds with, in ticks. */
     duration_ticks: number;
     probability: number;
@@ -400,6 +493,8 @@ export type ScanState = {
     replay_running: boolean;
     progress: ScanProgress | null;
     result: ScanResult | null;
+    /** Verdict of the latest analysis; survives BACK so the trigger stays visible. */
+    last_decision: Decision | null;
     error: string | null;
     risk: RiskSettings;
     risk_check: RiskCheck | null;
@@ -453,7 +548,9 @@ const idleBot = (): ScanBotState => ({
 });
  
 /** Contract phrasing used in the field the bot and the UI read. */
-export const signalDirection = (contract: DigitContract, target: number): string => {
+export const signalDirection = (contract: DigitContract, target: number | null): string => {
+    if (contract === 'DIGITEVEN') return 'Last digit will be even';
+    if (contract === 'DIGITODD') return 'Last digit will be odd';
     if (contract === 'DIGITMATCH') return `Last digit will match ${target}`;
     if (contract === 'DIGITDIFF') return `Last digit will differ from ${target}`;
     if (contract === 'DIGITOVER') return `Last digit will be over ${target}`;
@@ -462,6 +559,19 @@ export const signalDirection = (contract: DigitContract, target: number): string
  
 const signalIdOf = (candidate: ScanCandidate, ts: number): string =>
     `${candidate.symbol}:${candidate.contract}:${candidate.target}:${ts}`;
+
+/** Rebuilds the verdict for a re-ranked result, keeping a replay only when it tested the same signal. */
+const decisionFor = (result: ScanResult, best: ScanCandidate | null): Decision => {
+    const decision = buildDecision(best, { no_signal: result.no_signal, screened: result.candidates.length });
+    const report = result.replay;
+    const applies =
+        report !== null &&
+        best !== null &&
+        report.symbol === best.symbol &&
+        report.contract === best.contract &&
+        report.target === best.target;
+    return applies ? withReplayOutcome(decision, report) : decision;
+};
 
 /** Identity of a signal regardless of when it was analysed. */
 const signalKeyOf = (candidate: Pick<ScanCandidate, 'symbol' | 'contract' | 'target'>): string =>
@@ -481,6 +591,7 @@ const botSignalOf = (
     label: candidate.label,
     direction: signalDirection(candidate.contract, candidate.target),
     entry_digit: use_entry_digit ? candidate.entry_digit : null,
+    over2_mode: candidate.logic?.mode === 'over2' ? candidate.logic.over2_lane?.id ?? null : null,
     duration_ticks,
     probability: candidate.probability,
     probability_low: candidate.probability_low,
@@ -1182,7 +1293,7 @@ const QUOTE_FAILURE_LABEL: Record<QuoteFailureKind, string> = {
 /** The one line shown to the user; the raw code stays visible too. */
 const describeQuoteFailure = (failure: QuoteFailure): string => {
     const code = failure.code ? ` (${failure.code})` : '';
-    const subject = `${failure.symbol} · ${failure.contract} ${failure.target}`;
+    const subject = `${failure.symbol} · ${failure.contract}${failure.target === null ? '' : ` ${failure.target}`}`;
     return `Broker refused the proposal for ${subject}${code}: ${failure.message} [${QUOTE_FAILURE_LABEL[failure.kind]}]`;
 };
  
@@ -1205,7 +1316,6 @@ const sanitizeRisk = (value: Partial<RiskSettings>): RiskSettings => {
         take_profit: number(merged.take_profit, DEFAULT_RISK.take_profit, 0.01, 100000),
         stop_loss: number(merged.stop_loss, DEFAULT_RISK.stop_loss, 0.01, 100000),
         execution_mode: merged.execution_mode === 'automatic' ? 'automatic' : 'manual',
-        live_execution: merged.live_execution === true,
         use_entry_digit: merged.use_entry_digit !== false,
         auto_rescan: merged.auto_rescan === true,
         rescan_after: Math.round(number(merged.rescan_after, DEFAULT_RISK.rescan_after, 1, 100)),
@@ -1239,7 +1349,14 @@ const saveRisk = (risk: RiskSettings) => {
     }
 };
  
-const TARGET_FAMILIES: ScanFamily[] = ['DIGITMATCH', 'DIGITDIFF', 'DIGITOVER', 'DIGITUNDER'];
+const TARGET_FAMILIES: ScanFamily[] = [
+    'DIGITMATCH',
+    'DIGITDIFF',
+    'DIGITOVER',
+    'DIGITUNDER',
+    'DIGITEVEN',
+    'DIGITODD',
+];
  
 /**
  * Matches and Differs are family toggles that always analyse every digit;
@@ -1252,7 +1369,7 @@ const sanitizeTargets = (value: unknown): ScanTargets => {
     for (const family of TARGET_FAMILIES) {
         const raw = input[family];
         if (raw === undefined || raw === null || raw === '') continue;
-        if (scansEveryDigit(family) || raw === 'all') {
+        if (scansEveryDigit(family) || isGroupFamily(family) || raw === 'all') {
             next[family] = 'all';
             continue;
         }
@@ -1284,7 +1401,10 @@ const saveTargets = (targets: ScanTargets) => {
  
 const loadMethod = (): AnalysisMethod => {
     try {
-        return localStorage.getItem(METHOD_KEY) === 'logic' ? 'logic' : 'ai';
+        const saved = localStorage.getItem(METHOD_KEY);
+        return saved === 'logic' || saved === 'parity' || saved === 'matches' || saved === 'over2' || saved === 'reset'
+            ? saved
+            : 'ai';
     } catch {
         return 'ai';
     }
@@ -1457,12 +1577,10 @@ export class ScanAnalyserController {
         const saved_risk = loadRisk();
         // Automatic trading is armed per session by the dashboard switch; a
         // reload must never restart a bot unattended from a saved preference.
-        // Live trading is re-confirmed every session: a reload must never
-        // resume real-money execution from a saved preference.
+        // Execution itself always follows the account that is connected.
         const risk: RiskSettings = {
             ...saved_risk,
             execution_mode: saved_risk.execution_mode === 'automatic' ? 'manual' : saved_risk.execution_mode,
-            live_execution: false,
         };
         this.state = {
             view: 'dashboard',
@@ -1479,6 +1597,7 @@ export class ScanAnalyserController {
             replay_running: false,
             progress: null,
             result: null,
+            last_decision: null,
             error: null,
             risk,
             risk_check: null,
@@ -1502,7 +1621,10 @@ export class ScanAnalyserController {
     };
  
     private set(partial: Partial<ScanState>) {
-        this.state = { ...this.state, ...partial };
+        // Every path that publishes a result also refreshes the dashboard copy
+        // of the verdict, so the trigger under the analysis method stays true.
+        const last_decision = partial.result ? partial.result.decision : this.state.last_decision;
+        this.state = { ...this.state, last_decision, ...partial };
         this.listeners.forEach(listener => listener());
     }
  
@@ -1545,7 +1667,9 @@ export class ScanAnalyserController {
  
     setFamily(family: FamilyScope) {
         if (this.state.scanning) return;
-        this.set({ family, error: null });
+        // The previous verdict described the old selection; keeping it while
+        // the pins change shows a signal the user is no longer analysing.
+        this.set({ family, last_decision: null, error: null });
     }
  
     /**
@@ -1561,22 +1685,55 @@ export class ScanAnalyserController {
         else next[family] = scansEveryDigit(family) ? 'all' : target;
         const targets = sanitizeTargets(next);
         saveTargets(targets);
-        this.set({ targets, family: familyOfTargets(targets), error: null });
+        this.set({ targets, family: familyOfTargets(targets), last_decision: null, error: null });
     }
  
+    /**
+     * The top-two rule's entry gate is the most appearing digit, so it is not
+     * optional: the bot must wait for it even if the user left the switch off.
+     */
+    private entryGateEnabled(): boolean {
+        const method = this.session?.method ?? this.state.analysis_method;
+        // Even/Odd is a group contract: there is no digit for the bot to wait
+        // for, so MODE 2 never adds a digit gate.
+        if (method === 'parity') return false;
+        // MODE 4 builds its own Over 2 entry gate instead of a digit gate.
+        if (method === 'over2') return false;
+        // MODE 3 always waits for the most appearing digit before buying.
+        if (method === 'matches') return true;
+        return (
+            this.state.risk.use_entry_digit ||
+            (method === 'logic' && this.state.logic.DIGITMATCH === 'top_two')
+        );
+    }
+
     setAnalysisMethod(method: AnalysisMethod) {
         if (this.state.scanning) return;
         saveMethod(method);
-        if (method === 'logic') {
-            // The user's default rule-engine session: five runs per segment,
-            // entry scanned once, then a fresh analysis. A rescan setting the
-            // user already customised is never overwritten.
+        if (method === 'logic' || method === 'parity' || method === 'matches' || method === 'over2') {
+            // The rule-engine sessions trade in segments: five runs per
+            // segment, then a fresh analysis. A rescan setting the user
+            // already customised is never overwritten.
             const risk = this.state.risk;
             if (!risk.auto_rescan && risk.rescan_after === DEFAULT_RISK.rescan_after) {
                 this.setRisk({ auto_rescan: true, rescan_after: 5 });
             }
+            if (this.state.logic.DIGITMATCH === 'top_two' && !this.state.risk.use_entry_digit) {
+                this.setRisk({ use_entry_digit: true });
+            }
         }
-        this.set({ analysis_method: method, error: null });
+        // MODE 3's entry gate is the most appearing digit, so it is not optional.
+        if (method === 'matches' && !this.state.risk.use_entry_digit) {
+            this.setRisk({ use_entry_digit: true });
+        }
+        const focus_symbol =
+            method === 'logic' &&
+            this.state.logic.DIGITMATCH === 'top_two' &&
+            this.state.focus_symbol &&
+            !isOneSecondSymbol(this.state.focus_symbol)
+                ? null
+                : this.state.focus_symbol;
+        this.set({ analysis_method: method, last_decision: null, error: null, focus_symbol });
     }
  
     /** Matches: all-digits vs most/least appearance. Differs: multilayer vs appearance. */
@@ -1587,7 +1744,44 @@ export class ScanAnalyserController {
             [family]: mode,
         });
         saveLogic(logic);
-        this.set({ logic, error: null });
+        const top_two = family === 'DIGITMATCH' && logic.DIGITMATCH === 'top_two';
+        if (top_two && !this.state.risk.use_entry_digit) {
+            this.setRisk({ use_entry_digit: true });
+        }
+        const focus_symbol =
+            logic.DIGITMATCH === 'top_two' &&
+            this.state.focus_symbol &&
+            !isOneSecondSymbol(this.state.focus_symbol)
+                ? null
+                : this.state.focus_symbol;
+        this.set({ logic, focus_symbol, error: null });
+    }
+ 
+    /**
+     * MODE 3 chooses which of its two strategies run. Turning the last active
+     * strategy off is ignored, so the mode always has something to scan.
+     */
+    setMode3Strategy(strategy: 'matches' | 'differs', on: boolean) {
+        if (this.state.scanning) return;
+        const logic = this.state.logic;
+        if (!on && (strategy === 'matches' ? !logic.differs_on : !logic.matches_on)) return;
+        const next = sanitizeLogicSettings({
+            ...logic,
+            [strategy === 'matches' ? 'matches_on' : 'differs_on']: on,
+        });
+        saveLogic(next);
+        this.set({ logic: next, last_decision: null, error: null });
+    }
+ 
+    /** MODE 4 runs one chosen Over 2 mode, or both together. */
+    setOver2Selection(selection: Over2Selection) {
+        if (this.state.scanning) return;
+        const flags = over2SelectionFlags(selection);
+        const logic = this.state.logic;
+        if (logic.over2_mode_one === flags.one && logic.over2_mode_two === flags.two) return;
+        const next = sanitizeLogicSettings({ ...logic, over2_mode_one: flags.one, over2_mode_two: flags.two });
+        saveLogic(next);
+        this.set({ logic: next, last_decision: null, error: null });
     }
  
     /** Restricts Matches/Differs to the chosen digits; empty analyses every digit. */
@@ -1663,10 +1857,19 @@ export class ScanAnalyserController {
         // cannot mix AI-model and rule-based signals inside one session.
         const method: AnalysisMethod = session_scan && this.session ? this.session.method : this.state.analysis_method;
         const logic = session_scan && this.session ? this.session.logic : this.state.logic;
+        // MODE 5 owns its scan pipeline; the digit engine never starts on it.
+        if (method === 'reset') return this.state.result;
+        // MODE 2 pins the engine to Even/Odd and MODE 3 to the Matches gap
+        // rule, regardless of the dashboard pins.
+        const engine_scope = engineScopeFor(method, family, targets, logic);
+        const scan_family = engine_scope.family;
+        const scan_targets = engine_scope.targets;
+        const scan_logic = engine_scope.logic;
+        const ones_only = topTwoMatchesOnly(method, scan_family, scan_logic, scan_targets);
         const api = digitApi();
         this.refreshAccount();
         if (!api) {
-            this.publishDataFailure(family, 'No trading connection. Open the app and sign in first.');
+            this.publishDataFailure(scan_family, 'No trading connection. Open the app and sign in first.');
             if (session_scan) this.failSession('No trading connection, so the session was stopped.');
             return null;
         }
@@ -1697,8 +1900,17 @@ export class ScanAnalyserController {
                 await digitAnalyser.refreshMarkets();
                 markets = digitAnalyser.getState().markets;
             }
-            const universe = markets
-                .filter(market => market.is_open && marketInScope(market.symbol, this.state.market_scope))
+            // MODE 3 discovers every open digit market; the other methods follow
+            // the name-based scope.
+            let universe = markets
+                .filter(
+                    market =>
+                        market.is_open &&
+                        (method === 'matches' ||
+                            (ones_only
+                                ? isOneSecondSymbol(market.symbol)
+                                : marketInScope(market.symbol, this.state.market_scope)))
+                )
                 .slice()
                 .sort((a, b) => marketRank(a) - marketRank(b) || a.symbol.localeCompare(b.symbol));
             if (!universe.length) {
@@ -1707,32 +1919,77 @@ export class ScanAnalyserController {
                 const ready = api.connection?.readyState;
                 if (typeof ready === 'number' && ready === 0) {
                     this.publishDataFailure(
-                        family,
+                        scan_family,
                         'The trading connection is still opening, so no live market data is available yet. Try again in a moment.'
                     );
                 } else if (typeof ready !== 'number' || ready > 1) {
                     this.publishDataFailure(
-                        family,
+                        scan_family,
                         'The trading connection is not open, so Deriv could not return the market list. Reconnecting…'
                     );
                     void this.recoverConnection();
                 } else {
-                    this.publishDataFailure(family, 'Deriv returned no open market that supports digit contracts.');
+                    this.publishDataFailure(scan_family, 'Deriv returned no open market that supports digit contracts.');
                 }
                 if (session_scan) this.failSession('No open market supports digit contracts, so the session was stopped.');
                 return null;
             }
+            // MODE 3 measures the real tick cadence of every open digit market
+            // and keeps only markets delivering a tick every 1.5 seconds or
+            // faster. Flat indices stream every two seconds, so they are
+            // excluded by measurement, not by their name.
+            if (method === 'matches') {
+                this.feed.attach(api);
+                this.set({
+                    progress: {
+                        stage: 0,
+                        message: `Measuring tick delivery on ${universe.length} markets…`,
+                        markets_done: 0,
+                        markets_total: universe.length,
+                        started_at,
+                    },
+                });
+                await this.feed.ensure(universe, { force: true });
+                const measured = universe
+                    .map(market => ({ market, times: this.feed.snapshot(market.symbol)?.times ?? [] }))
+                    .filter(entry => isFastTickMarket(entry.times));
+                universe = measured.map(entry => entry.market);
+                if (!universe.length) {
+                    this.publishDataFailure(
+                        scan_family,
+                        'No open digit market delivered ticks fast enough for MODE 3. It needs a measured tick every 1.5 seconds or faster; flat indices tick about once every two seconds.'
+                    );
+                    if (session_scan) {
+                        this.failSession('No market delivers ticks fast enough for MODE 3, so the session was stopped.');
+                    }
+                    return null;
+                }
+                // Release the slow markets from the live feed before analysis.
+                this.feed.setMarkets(universe);
+                this.publishDiagnostics({ last_tick_at: this.feed.status().last_tick_at });
+            }
             // A session rescan keeps looking across every market: the segment
             // already traded one market, and scanning only that market would
             // re-suggest the same signal. A manual scan follows the selector.
+            // The top-two and MODE 3 rules ignore a market selection that does
+            // not belong to their scanned universe.
             const requested = session_scan ? null : this.state.focus_symbol;
-            const focus = requested ? universe.find(market => market.symbol === requested) ?? null : null;
-            if (requested && !focus) {
+            const selected = !requested
+                ? null
+                : method === 'matches'
+                  ? universe.some(market => market.symbol === requested)
+                      ? requested
+                      : null
+                  : !ones_only || isOneSecondSymbol(requested)
+                    ? requested
+                    : null;
+            const focus = selected ? universe.find(market => market.symbol === selected) ?? null : null;
+            if (selected && !focus) {
                 this.publishDataFailure(
-                    family,
-                    `The selected market (${requested}) is not open for digit contracts right now. Choose another market.`
+                    scan_family,
+                    `The selected market (${selected}) is not open for digit contracts right now. Choose another market.`
                 );
-                if (session_scan) this.failSession(`The selected market (${requested}) is no longer open, so the session was stopped.`);
+                if (session_scan) this.failSession(`The selected market (${selected}) is no longer open, so the session was stopped.`);
                 return null;
             }
             const scope = focus ? [focus] : universe;
@@ -1753,7 +2010,7 @@ export class ScanAnalyserController {
             this.publishDiagnostics({
                 scope: focus ? 'single' : 'all',
                 scan_symbols: scope.map(market => market.symbol),
-                contract: family,
+                contract: scan_family,
                 symbol: focus?.symbol ?? null,
                 market_name: focus?.name ?? null,
                 analysis_status: null,
@@ -1767,7 +2024,9 @@ export class ScanAnalyserController {
  
             // A fresh scan always re-reads history so the analysis is built on
             // the latest 1000 real ticks, not on a buffer from an older scan.
-            await this.feed.ensure(scope, { force: true });
+            // MODE 3 hydrated the whole universe moments ago while measuring
+            // delivery speed, so its scope is already fresh.
+            if (method !== 'matches') await this.feed.ensure(scope, { force: true });
             // Every market in scope must contribute its own tick history. A
             // single dropped history request gets one retry before the analysis
             // begins, so one slow market cannot silently drop out of the scan.
@@ -1833,12 +2092,12 @@ export class ScanAnalyserController {
             for (const market of scope) {
                 const sample = samples.get(market.symbol);
                 if (!sample) continue;
-                if (method === 'logic') {
-                    const logicResult = evaluateLogicMarket(sample, family, targets, logic);
+                if (method === 'logic' || method === 'parity' || method === 'matches' || method === 'over2') {
+                    const logicResult = evaluateLogicMarket(sample, scan_family, scan_targets, scan_logic);
                     logicResult.failures.forEach(reason => logic_failures.push(reason));
                     evaluations.set(market.symbol, logicResult.evaluation);
                 } else {
-                    const aiEvaluation = evaluateMarket(sample, 'ALL', targets, {
+                    const aiEvaluation = evaluateMarket(sample, 'ALL', scan_targets, {
                         entry_horizon: this.state.risk.duration_ticks,
                         auto_duration: this.state.risk.duration_mode === 'auto',
                     });
@@ -1846,7 +2105,7 @@ export class ScanAnalyserController {
                     // barriers are adopted, and the rule's reliability floor lifts the
                     // ensemble wherever it agrees, so an AI signal is never weaker
                     // than the rule signal on the same market.
-                    const ruleEvaluation = evaluateLogicMarket(sample, family, targets, logic, aiEvaluation.ensemble);
+                    const ruleEvaluation = evaluateLogicMarket(sample, scan_family, scan_targets, scan_logic, aiEvaluation.ensemble);
                     evaluations.set(market.symbol, fuseWithRuleEvidence(aiEvaluation, ruleEvaluation.evaluation));
                 }
             }
@@ -1882,7 +2141,7 @@ export class ScanAnalyserController {
             // depends on whether the broker answered.
             const quotes = new Map<string, ScanQuote>();
             const attempted = new Set<string>();
-            const quoteKey = (item: { symbol: string; contract: string; target: number }) =>
+            const quoteKey = (item: { symbol: string; contract: string; target: number | null }) =>
                 `${item.symbol}:${item.contract}:${item.target}`;
             for (const evaluation of ordered) {
                 if (quotes.size >= QUOTE_BUDGET) break;
@@ -1894,9 +2153,12 @@ export class ScanAnalyserController {
                 const shortlist = shortlistForQuote(
                     evaluation,
                     limit,
-                    family !== 'ALL' ? family : undefined,
-                    targets
-                ).filter(item => (family === 'ALL' || item.contract === family) && matchesTargets(item, targets));
+                    scan_family !== 'ALL' ? scan_family : undefined,
+                    scan_targets
+                ).filter(
+                    item =>
+                        (scan_family === 'ALL' || item.contract === scan_family) && matchesTargets(item, scan_targets)
+                );
                 for (const item of shortlist) {
                     if (attempted.has(quoteKey(item))) continue;
                     attempted.add(quoteKey(item));
@@ -1926,7 +2188,9 @@ export class ScanAnalyserController {
             ordered.forEach(evaluation => {
                 analysed.push(
                     ...evaluation.candidates.filter(
-                        item => (family === 'ALL' || item.contract === family) && matchesTargets(item, targets)
+                        item =>
+                            (scan_family === 'ALL' || item.contract === scan_family) &&
+                            matchesTargets(item, scan_targets)
                     )
                 );
             });
@@ -1941,7 +2205,8 @@ export class ScanAnalyserController {
             const scopeRanked = (list: ScanCandidate[]) =>
                 list.filter(
                     candidate =>
-                        (family === 'ALL' || candidate.contract === family) && matchesTargets(candidate, targets)
+                        (scan_family === 'ALL' || candidate.contract === scan_family) &&
+                        matchesTargets(candidate, scan_targets)
                 );
             const pickBest = (list: ScanCandidate[]) => {
                 const scoped = scopeRanked(list);
@@ -1977,7 +2242,7 @@ export class ScanAnalyserController {
             let no_signal: string | null = null;
             if (!best && data.status === 'NO_VALID_SIGNAL') {
                 no_signal =
-                    method === 'logic' && logic_failures.length
+                    (method === 'logic' || method === 'parity' || method === 'matches' || method === 'over2') && logic_failures.length
                         ? `${logic_failures[0]}${
                               logic_failures.length > 1
                                   ? ` (+${logic_failures.length - 1} more market${
@@ -1985,7 +2250,7 @@ export class ScanAnalyserController {
                                     } did not meet the rule)`
                                   : ''
                           }`
-                        : hasTargets(targets)
+                        : hasTargets(scan_targets)
                           ? 'No market met the selected digit targets. Widen the targets or scan again.'
                           : 'The analysis found no tradable contract on the scanned market.';
             }
@@ -1994,6 +2259,8 @@ export class ScanAnalyserController {
             samples.forEach((value, key) => {
                 sample_map[key] = value;
             });
+
+            const decision = buildDecision(best, { no_signal, screened: analysed.length });
  
             const board_symbol = focus?.symbol ?? best?.symbol ?? null;
             const board_market = board_symbol ? universe.find(market => market.symbol === board_symbol) ?? null : null;
@@ -2003,8 +2270,8 @@ export class ScanAnalyserController {
  
             const result: ScanResult = {
                 ts: now,
-                family,
-                targets,
+                family: scan_family,
+                targets: scan_targets,
                 status: data.status,
                 data,
                 markets_scanned: data.markets_eligible,
@@ -2016,6 +2283,7 @@ export class ScanAnalyserController {
                 reversion: best ? analyseReversion(sample_map[best.symbol]?.digits ?? []) : null,
                 replay: null,
                 no_signal,
+                decision,
                 elapsed_ms: now - started_at,
                 quotes: this.quote_calls,
                 quote_failures: this.quote_failures,
@@ -2033,7 +2301,7 @@ export class ScanAnalyserController {
             this.publishDiagnostics({
                 scope: focus ? 'single' : 'all',
                 scan_symbols: scope.map(market => market.symbol),
-                contract: family,
+                contract: scan_family,
                 symbol: board_symbol,
                 market_name: board_market?.name ?? null,
                 analysis_status: data.status,
@@ -2093,10 +2361,21 @@ export class ScanAnalyserController {
      */
     setFocusSymbol(symbol: string | null) {
         if (this.state.scanning) return;
+        const ones_only = topTwoMatchesOnly(
+            this.state.analysis_method,
+            this.state.family,
+            this.state.logic,
+            this.state.targets
+        );
         const next =
             symbol &&
             this.state.markets.some(
-                market => market.symbol === symbol && marketInScope(market.symbol, this.state.market_scope)
+                market =>
+                    market.symbol === symbol &&
+                    (this.state.analysis_method === 'matches' ||
+                        (ones_only
+                            ? isOneSecondSymbol(market.symbol)
+                            : marketInScope(market.symbol, this.state.market_scope)))
             )
                 ? symbol
                 : null;
@@ -2118,16 +2397,25 @@ export class ScanAnalyserController {
             await digitAnalyser.refreshMarkets();
             markets = digitAnalyser.getState().markets;
         }
+        const ones_only = topTwoMatchesOnly(
+            this.state.analysis_method,
+            this.state.family,
+            this.state.logic,
+            this.state.targets
+        );
+        const in_universe = (symbol: string): boolean =>
+            this.state.analysis_method === 'matches'
+                ? true
+                : ones_only
+                  ? isOneSecondSymbol(symbol)
+                  : marketInScope(symbol, this.state.market_scope);
         const open = markets
-            .filter(market => market.is_open)
+            .filter(market => market.is_open && (!ones_only || isOneSecondSymbol(market.symbol)))
             .slice()
             .sort((a, b) => marketRank(a) - marketRank(b) || a.symbol.localeCompare(b.symbol));
         if (!open.length) return this.state.markets;
         const current = this.state.focus_symbol;
-        const valid =
-            current && open.some(market => market.symbol === current && marketInScope(market.symbol, this.state.market_scope))
-                ? current
-                : null;
+        const valid = current && open.some(market => market.symbol === current && in_universe(market.symbol)) ? current : null;
         // No symbol is chosen by default: the scan follows the all-markets
         // option until the user picks a specific market.
         this.set({ markets: open, focus_symbol: valid });
@@ -2312,7 +2600,13 @@ export class ScanAnalyserController {
             const targets = this.session?.targets ?? state.targets;
             const method = this.session?.method ?? state.analysis_method;
             const logic = this.session?.logic ?? state.logic;
-            const quoteKey = (candidate: { symbol: string; contract: string; target: number }) =>
+            // MODE 2 and MODE 3 keep their fixed engine scope on every live
+            // refresh, even if the dashboard pins were changed.
+            const engine_scope = engineScopeFor(method, family, targets, logic);
+            const scan_family = engine_scope.family;
+            const scan_targets = engine_scope.targets;
+            const scan_logic = engine_scope.logic;
+            const quoteKey = (candidate: { symbol: string; contract: string; target: number | null }) =>
                 `${candidate.symbol}:${candidate.contract}:${candidate.target}`;
             const samples = new Map<string, ScanSample>();
             const evaluations = new Map<string, MarketEvaluation>();
@@ -2324,14 +2618,20 @@ export class ScanAnalyserController {
                     digits: snapshot.digits,
                 };
                 samples.set(symbol, sample);
-                if (method === 'logic') {
-                    evaluations.set(symbol, evaluateLogicMarket(sample, family, targets, logic).evaluation);
+                if (method === 'logic' || method === 'parity' || method === 'matches' || method === 'over2') {
+                    evaluations.set(symbol, evaluateLogicMarket(sample, scan_family, scan_targets, scan_logic).evaluation);
                 } else {
-                    const aiEvaluation = evaluateMarket(sample, 'ALL', targets, {
+                    const aiEvaluation = evaluateMarket(sample, 'ALL', scan_targets, {
                         entry_horizon: this.state.risk.duration_ticks,
                         auto_duration: this.state.risk.duration_mode === 'auto',
                     });
-                    const ruleEvaluation = evaluateLogicMarket(sample, family, targets, logic, aiEvaluation.ensemble);
+                    const ruleEvaluation = evaluateLogicMarket(
+                        sample,
+                        scan_family,
+                        scan_targets,
+                        scan_logic,
+                        aiEvaluation.ensemble
+                    );
                     evaluations.set(symbol, fuseWithRuleEvidence(aiEvaluation, ruleEvaluation.evaluation));
                 }
             }
@@ -2358,8 +2658,8 @@ export class ScanAnalyserController {
                 const top = shortlistForQuote(
                     focus_evaluation,
                     1,
-                    family !== 'ALL' ? family : undefined,
-                    targets
+                    scan_family !== 'ALL' ? scan_family : undefined,
+                    scan_targets
                 )[0];
                 const key = top ? quoteKey(top) : null;
                 if (top && key && !previous.has(key)) {
@@ -2391,7 +2691,8 @@ export class ScanAnalyserController {
             let ranked = rankCandidates(classified);
             const scoped = ranked.filter(
                 candidate =>
-                    (family === 'ALL' || candidate.contract === family) && matchesTargets(candidate, targets)
+                    (scan_family === 'ALL' || candidate.contract === scan_family) &&
+                    matchesTargets(candidate, scan_targets)
             );
             const focused_ranked = state.focus_symbol
                 ? scoped.filter(candidate => candidate.symbol === state.focus_symbol)
@@ -2452,6 +2753,7 @@ export class ScanAnalyserController {
                     candidates: ranked.length ? ranked : classified,
                     best,
                     best_tier: best?.tier ?? null,
+                    decision: decisionFor(result, best),
                     families: familySummaries(ranked),
                     signal_status: signalStatusOf(best),
                     signal_id: best ? signalIdOf(best, now) : null,
@@ -2473,7 +2775,7 @@ export class ScanAnalyserController {
             this.publishDiagnostics({
                 symbol: board_symbol,
                 market_name: market?.name ?? null,
-                contract: family,
+                contract: scan_family,
                 analysis_status: data.status,
                 quote_status: best?.priced ? 'quoted' : this.quote_failure ? 'failed' : this.state.diagnostics.quote_status,
                 quote_requests: this.quote_calls,
@@ -2483,10 +2785,10 @@ export class ScanAnalyserController {
                 broker_error: this.quote_failure,
                 last_tick_at: this.feed.status().last_tick_at,
             });
-            // The rule engine holds its signal until the two-tick entry pattern
-            // fires; once it does, automatic mode starts the bot immediately.
+            // A rule-engine signal that becomes valid on live ticks is started
+            // by automatic mode without waiting for the next rescan.
             if (
-                method === 'logic' &&
+                (method === 'logic' || method === 'parity' || method === 'matches' || method === 'over2') &&
                 this.state.bot.status === 'idle' &&
                 this.state.result &&
                 this.shouldAutoStart(this.state.result)
@@ -2524,7 +2826,9 @@ export class ScanAnalyserController {
             const report = replayCandidate(sample, best);
             this.set({
                 replay_running: false,
-                result: report ? { ...result, replay: report } : result,
+                result: report
+                    ? { ...result, replay: report, decision: withReplayOutcome(result.decision, report) }
+                    : result,
                 error: report ? null : 'Not enough tick history to replay this signal.',
             });
             return report;
@@ -2552,6 +2856,7 @@ export class ScanAnalyserController {
             reversion: null,
             replay: null,
             no_signal: null,
+            decision: buildDecision(null, { no_signal: reason, screened: 0 }),
             elapsed_ms: 0,
             quotes: 0,
             quote_failures: 0,
@@ -2613,7 +2918,7 @@ export class ScanAnalyserController {
             underlying_symbol: candidate.symbol,
             duration: effectiveDuration(risk, candidate),
             duration_unit: 't',
-            barrier: candidate.target,
+            ...(candidate.target === null ? {} : { barrier: candidate.target }),
         };
         this.last_quote_symbol = candidate.symbol;
         let failure: QuoteFailure | null = null;
@@ -2706,7 +3011,6 @@ export class ScanAnalyserController {
         return {
             balance: account.balance,
             is_demo: account.is_virtual,
-            live_authorized: account.is_virtual || this.state.risk.live_execution === true,
             signal_age_ms: this.state.result ? Date.now() - this.state.result.ts : Number.POSITIVE_INFINITY,
             sample_size: candidate?.sample_size ?? 0,
             reliability: candidate?.reliability ?? 0,
@@ -2737,8 +3041,10 @@ export class ScanAnalyserController {
             state.risk.execution_mode === 'automatic' &&
             state.auto_confirmed &&
             state.view === 'results' &&
-            Boolean(result.best?.priced) &&
-            result.signal_status !== 'NONE' &&
+            Boolean(result.best && (result.best.priced || isDigitStatsRule(result.best.logic?.mode))) &&
+            // Automatic execution only runs validated edges; a NO TRADE
+            // verdict stays a manual decision.
+            result.decision.action === 'TRADE' &&
             state.bot.status !== 'running' &&
             state.bot.status !== 'starting'
         );
@@ -2747,13 +3053,22 @@ export class ScanAnalyserController {
     private beginSession(auto: boolean): SessionContext {
         this.auto_stop_streak = 0;
         this.auto_stop_settled = -1;
+        // Store the engine scope the session really scans, so rescans keep the
+        // same barriers (MODE 2 always swaps the pins for Even/Odd, MODE 3 for
+        // the Matches gap rule on every digit).
+        const scope = engineScopeFor(
+            this.state.analysis_method,
+            this.state.family,
+            this.state.targets,
+            this.state.logic
+        );
         this.session = {
             started_at: Date.now(),
-            family: this.state.family,
+            family: scope.family,
             // Every rescan in this session keeps the barriers it began with.
-            targets: this.state.targets,
+            targets: scope.targets,
             method: this.state.analysis_method,
-            logic: this.state.logic,
+            logic: scope.logic,
             auto,
             signal: null,
             used: new Set(),
@@ -2777,16 +3092,22 @@ export class ScanAnalyserController {
      * total, so they receive the configured limits whole. The analyser keeps
      * monitoring session-wide totals separately and stops on the same limits.
      */
-    private segmentLimits(session: SessionContext) {
+    private segmentLimits(session: SessionContext, candidate?: ScanCandidate | null) {
         const risk = this.state.risk;
         const until_rescan = risk.auto_rescan
             ? Math.max(1, risk.rescan_after - (session.settled - session.rescan_cursor))
             : MAX_RUNS;
         const until_max = risk.max_trades > 0 ? Math.max(1, risk.max_trades - session.settled) : MAX_RUNS;
+        // The Differs lanes fix their own runs (2 by default); the segment
+        // never trades more than the rule itself asks for.
+        const until_candidate =
+            candidate?.suggested_runs && candidate.suggested_runs > 0
+                ? Math.max(1, candidate.suggested_runs - (session.settled - session.rescan_cursor))
+                : MAX_RUNS;
         return {
             take_profit: cents(risk.take_profit),
             stop_loss: cents(risk.stop_loss),
-            max_runs: Math.max(1, Math.min(MAX_RUNS, until_rescan, until_max)),
+            max_runs: Math.max(1, Math.min(MAX_RUNS, until_rescan, until_max, until_candidate)),
         };
     }
  
@@ -2865,7 +3186,11 @@ export class ScanAnalyserController {
         // opportunity twice and repeat the same signal in the build history.
         // The next segment must come from a fresh analysis, which scans every
         // market again and skips the contracts this session already used.
-        const refresh = this.state.risk.auto_rescan;
+        // MODE 3 also re-analyses at every segment boundary so both the
+        // Matches and Differs rules keep following the live digit percentages.
+        // MODE 4 re-analyses at every boundary too, so both Over 2 lanes are
+        // rebuilt from the market's own 1000 ticks.
+        const refresh = this.state.risk.auto_rescan || session.method === 'matches' || session.method === 'over2';
         if (!refresh && signal && candidate && Date.now() - signal.ts <= SIGNAL_TTL_MS) {
             await this.launch(candidate as ScanCandidate, { auto: true });
             return;
@@ -2885,6 +3210,22 @@ export class ScanAnalyserController {
         );
     }
  
+    /**
+     * Consecutive settled losses in the live session. Restarts rebuild the bot,
+     * so this streak is handed to the architect to keep the recovery stake.
+     */
+    private consecutiveLosses(): number {
+        const session = this.session;
+        if (!session) return 0;
+        const settled = [...session.seen.values()].filter(trade => trade.won !== null);
+        let streak = 0;
+        for (let index = settled.length - 1; index >= 0; index--) {
+            if (settled[index].won) break;
+            streak++;
+        }
+        return streak;
+    }
+
     /**
      * Re-quotes, re-validates and hands the exact signal to the architect bot.
      * Called for a first run, a resume and every rescan restart.
@@ -2929,8 +3270,10 @@ export class ScanAnalyserController {
             const quote = await this.quote(api, candidate, state.risk);
             // A refused re-quote limits confidence but does not stop a demo
             // run: the broker still prices the contract at purchase. Live
-            // execution needs a fresh quote before real money is committed.
-            if (!quote && !this.riskContext(candidate).is_demo) {
+            // execution needs a fresh quote before real money is committed,
+            // except for the digit-stats rules whose entry is decided by the
+            // digits' own percentages rather than the payout.
+            if (!quote && !this.riskContext(candidate).is_demo && !isDigitStatsRule(candidate.logic?.mode)) {
                 throw new Error(
                     this.quote_failure
                         ? describeQuoteFailure(this.quote_failure)
@@ -2965,9 +3308,14 @@ export class ScanAnalyserController {
                 ? { wins: 0, losses: 0, net: 0, completed: 0 }
                 : { wins: state.bot.wins, losses: state.bot.losses, net: state.bot.net, completed: state.bot.completed };
             session.segment_base_net = carried.net;
-            const limits = this.segmentLimits(session);
+            const limits = this.segmentLimits(session, refreshed);
  
             const duration_ticks = effectiveDuration(state.risk, refreshed);
+            // A restart mid-session must resume the recovery stake: the rebuilt
+            // bot re-runs "Run once at start" and would otherwise trade the
+            // base stake again, so martingale never fires after a segment stop.
+            const carry_losses = this.consecutiveLosses();
+            const carry_stake = carry_losses > 0 ? recoveryStake(state.risk, carry_losses) : undefined;
             const outcome = await syncArchitectSignal({
                 symbol: candidate.symbol,
                 market: market_ref,
@@ -2982,23 +3330,30 @@ export class ScanAnalyserController {
                 take_profit: limits.take_profit,
                 martingale: state.risk.martingale,
                 martingale_after_losses: state.risk.martingale_after_losses,
+                carry_stake,
+                carry_losses: carry_losses > 0 ? carry_losses : undefined,
                 probability: refreshed.probability,
                 probability_low: refreshed.probability_low,
                 quality: refreshed.tier,
                 baseline: refreshed.sample_size,
                 agreement: refreshed.stability,
-                entry_digit: state.risk.use_entry_digit ? refreshed.entry_digit : null,
+                entry_digit: this.entryGateEnabled() ? refreshed.entry_digit : null,
+                // MODE 4 builds the dedicated Over 2 gate; the bot re-checks
+                // the exact statistics and entry trigger before every trade.
+                entry_over2:
+                    session.method === 'over2' && refreshed.logic?.mode === 'over2'
+                        ? refreshed.logic.over2_lane?.id ?? null
+                        : null,
                 // Logic sessions scan their entry once per segment, then trade
                 // the remaining runs before the rescan rebuilds the bot.
                 entry_scan: session.method === 'logic' ? 'once' : 'each_trade',
                 autorun: true,
-                allow_live: state.risk.live_execution === true,
                 may_stop_running: false,
             });
  
             if (!outcome.ok || !outcome.running) throw new Error(outcome.message);
  
-            const signal = botSignalOf(refreshed, result.ts, state.risk.use_entry_digit, duration_ticks);
+            const signal = botSignalOf(refreshed, result.ts, this.entryGateEnabled(), duration_ticks);
             session.used.add(signalKeyOf(refreshed));
             session.signal = signal;
             session.paused = false;
@@ -3010,6 +3365,7 @@ export class ScanAnalyserController {
                 result: {
                     ...result,
                     best: refreshed,
+                    decision: decisionFor(result, refreshed),
                     candidates: result.candidates.map(item =>
                         item.symbol === refreshed.symbol && item.contract === refreshed.contract && item.target === refreshed.target
                             ? refreshed
@@ -3280,6 +3636,9 @@ export class ScanAnalyserController {
         const top = result.best;
         if (!top) return null;
         if (!session.used.has(signalKeyOf(top))) return top;
+        // MODE 3 rebuilds its evidence on every rescan, so the same validated
+        // rule on the same market is a new opportunity, not a stale repeat.
+        if ((session.method === 'matches' || session.method === 'over2') && top.logic?.validated) return top;
         const fresh = result.candidates.filter(
             candidate =>
                 (session.family === 'ALL' || candidate.contract === session.family) &&
@@ -3306,7 +3665,10 @@ export class ScanAnalyserController {
         // another rescan right after this one. Pull the totals in first.
         this.refreshBot();
         if (this.session !== session) return;
-        const best = this.freshRescanSignal(result, session);
+        // An automatic session only continues on a validated edge; a rescan
+        // that returns NO TRADE pauses instead of trading a weak signal.
+        const gated = session.auto && result.decision.action !== 'TRADE';
+        const best = gated ? null : this.freshRescanSignal(result, session);
         // Demo runs may start on an unpriced signal: the broker prices the
         // contract at purchase. Live runs still need a fresh quote first.
         const demo_lenient = best !== null && this.riskContext(best).is_demo;
@@ -3314,7 +3676,7 @@ export class ScanAnalyserController {
             session.signal = null;
             session.rescan_cursor = session.settled;
             const auto = session.auto || this.state.risk.execution_mode === 'automatic';
-            if (auto && session.rescan_retries < MAX_RESCAN_RETRIES) {
+            if (auto && !gated && session.rescan_retries < MAX_RESCAN_RETRIES) {
                 // Quoting can fail for a moment without the market being
                 // unusable. An automatic session retries before it pauses.
                 session.rescan_retries += 1;
@@ -3346,9 +3708,11 @@ export class ScanAnalyserController {
                     runs_since_rescan: session.settled - session.rescan_cursor,
                     message: best
                         ? 'A fresh signal is ready, but the broker did not price it. Review the results and run the bot when a price is available.'
-                        : result.best
-                          ? 'The rescan found no new signal — the analysis only repeats a contract this session already traded. The session is paused.'
-                          : 'The fresh analysis produced no tradable signal. The session is paused.',
+                        : gated
+                          ? 'Automatic execution paused: the fresh analysis returned NO TRADE, so no weak signal was started.'
+                          : result.best
+                            ? 'The rescan found no new signal — the analysis only repeats a contract this session already traded. The session is paused.'
+                            : 'The fresh analysis produced no tradable signal. The session is paused.',
                 },
             });
             return;
@@ -3357,7 +3721,7 @@ export class ScanAnalyserController {
         session.signal = botSignalOf(
             best,
             result.ts,
-            this.state.risk.use_entry_digit,
+            this.entryGateEnabled(),
             effectiveDuration(this.state.risk, best)
         );
         session.rescan_cursor = session.settled;
@@ -3468,10 +3832,23 @@ export class ScanAnalyserController {
         // it ever trades. It deliberately never fires before the segment's first
         // settlement, so a market still waiting for its entry pattern never
         // stops the bot.
-        if (session && session.method === 'logic' && session.signal && settled - session.rescan_cursor > 0) {
+        if (
+            session &&
+            (session.method === 'logic' ||
+                session.method === 'parity' ||
+                session.method === 'matches' ||
+                session.method === 'over2') &&
+            session.signal &&
+            settled - session.rescan_cursor > 0
+        ) {
             const snapshot = this.feed.snapshot(session.signal.symbol);
             if (snapshot?.hydrated && snapshot.digits.length >= 200) {
-                const exit = logicExit(snapshot.digits, session.signal.contract, session.signal.target);
+                const exit = logicExit(snapshot.digits, session.signal.contract, session.signal.target, {
+                    matches_gap: session.method === 'matches',
+                    differs_pair: session.method === 'matches',
+                    over2_mode: session.method === 'over2' ? session.signal.over2_mode : null,
+                    entry_digit: session.signal.entry_digit,
+                });
                 if (exit.exit) {
                     // A rescan is already rotating to a fresh market; do not end
                     // the session that is in the middle of moving on.
@@ -3495,6 +3872,47 @@ export class ScanAnalyserController {
                     this.endSession(
                         'logic_exit',
                         `RULE EXIT — ${exit.reason} Trading on ${session.signal.symbol} stopped; run a fresh analysis for a new market.`
+                    );
+                    return;
+                }
+            }
+        }
+
+        // A matches or MODE 4 session rechecks its rule immediately before the
+        // segment's next purchase: while nothing is in flight, a setup whose
+        // most/second digits or percentages no longer hold must not enter.
+        if (
+            session &&
+            (session.method === 'matches' || session.method === 'over2') &&
+            session.signal &&
+            settled - session.rescan_cursor === 0 &&
+            !session.rescanning &&
+            !pool.some(trade => trade.won === null)
+        ) {
+            const snapshot = this.feed.snapshot(session.signal.symbol);
+            if (snapshot?.hydrated && snapshot.digits.length >= 200) {
+                const check =
+                    session.method === 'over2'
+                        ? over2EntryCheck(snapshot.digits, session.signal.over2_mode)
+                        : session.signal.contract === 'DIGITDIFF'
+                          ? differsEntryCheck(snapshot.digits, session.signal.target)
+                          : matchesEntryCheck(snapshot.digits, session.signal.entry_digit, session.signal.target);
+                if (!check.ok) {
+                    const auto = session.auto || this.state.risk.execution_mode === 'automatic';
+                    if (auto && this.state.risk.auto_rescan && !this.stop_requested) {
+                        this.set({
+                            bot: {
+                                ...this.state.bot,
+                                phase: 'CHECKING_LIMITS',
+                                message: `Pre-entry revalidation failed (${check.reason}) Re-scanning for a fresh market…`,
+                            },
+                        });
+                        void this.rescanSession();
+                        return;
+                    }
+                    this.endSession(
+                        'logic_exit',
+                        `RULE EXIT — ${check.reason} No trade was placed on ${session.signal.symbol}; run a fresh analysis for a new market.`
                     );
                     return;
                 }
@@ -3558,7 +3976,7 @@ export class ScanAnalyserController {
         if (running && status === 'paused' && !this.stop_requested) {
             status = 'running';
             phase = 'EXECUTING';
-            message = 'The demo bot is running.';
+            message = 'The bot is running.';
         } else if (!running && status === 'running' && elapsed > 5000 && !this.stop_requested) {
             const auto = session !== null && (session.auto || this.state.risk.execution_mode === 'automatic');
             if (auto && session) {
@@ -3582,12 +4000,12 @@ export class ScanAnalyserController {
                 if (this.auto_stop_streak > AUTO_RESTART_LIMIT) {
                     this.pauseSession(
                         'engine',
-                        'The demo bot kept stopping without completing a trade, so automatic restarts are paused. Check the demo account and the engine, then resume.'
+                        'The bot kept stopping without completing a trade, so automatic restarts are paused. Check the account and the engine, then resume.'
                     );
                     return;
                 }
                 void this.continueSession(
-                    'The demo bot stopped between segments. Restarting automatically…',
+                    'The bot stopped between segments. Restarting automatically…',
                     settled,
                     net
                 );
@@ -3598,7 +4016,7 @@ export class ScanAnalyserController {
             status = 'paused';
             phase = 'CHECKING_LIMITS';
             stop_reason = 'engine';
-            message = 'The demo bot is no longer running. Review the limits and resume with a valid signal.';
+            message = 'The bot is no longer running. Review the limits and resume with a valid signal.';
             if (session) session.paused = true;
         }
  
@@ -3659,7 +4077,7 @@ export class ScanAnalyserController {
             diagnostics: {
                 ...idleDiagnostics(),
                 ...this.connectionInfo(),
-                contract: this.state.family,
+                contract: engineScopeFor(this.state.analysis_method, this.state.family, this.state.targets, this.state.logic).family,
             },
         });
         this.bot_signature = '';

@@ -14,7 +14,7 @@ export type ReplayTrade = {
 export type ReplayReport = {
     symbol: string;
     contract: DigitContract;
-    target: number;
+    target: number | null;
     label: string;
     /** Ticks used to fit the model; every replayed tick comes strictly after this. */
     train_size: number;

@@ -33,6 +33,7 @@ import {
 import {
     LabelPairedChartLineCaptionRegularIcon,
     LabelPairedChartMixedCaptionRegularIcon,
+    LabelPairedChartTradingviewMdRegularIcon,
     LabelPairedObjectsColumnCaptionRegularIcon,
     LabelPairedPuzzlePieceTwoCaptionBoldIcon,
 } from '@deriv/quill-icons/LabelPaired';
@@ -47,6 +48,7 @@ import './main.scss';
 
 const ChartWrapper = lazy(() => import('../chart/chart-wrapper'));
 const Digits = lazy(() => import('../digits'));
+const DTrader = lazy(() => import('../dtrader'));
 const Tutorial = lazy(() => import('../tutorials'));
 
 const AppWrapper = observer(() => {
@@ -80,7 +82,7 @@ const AppWrapper = observer(() => {
     const { clear } = summary_card;
     const { DASHBOARD, BOT_BUILDER } = DBOT_TABS;
     const init_render = React.useRef(true);
-    const hash = ['dashboard', 'bot_builder', 'chart', 'digits', 'tutorial'];
+    const hash = ['dashboard', 'bot_builder', 'chart', 'digits', 'dtrader', 'tutorial'];
     const { isDesktop } = useDevice();
     const location = useLocation();
     const navigate = useNavigate();
@@ -445,6 +447,25 @@ const AppWrapper = observer(() => {
                             >
                                 <Suspense fallback={<ChunkLoader message={localize('Please wait, loading digits...')} />}>
                                     <Digits />
+                                </Suspense>
+                            </div>
+                            <div
+                                label={
+                                    <>
+                                        <LabelPairedChartTradingviewMdRegularIcon
+                                            height='24px'
+                                            width='24px'
+                                            fill='var(--text-general)'
+                                        />
+                                        <Localize i18n_default_text='dtrader' />
+                                    </>
+                                }
+                                id='id-dtrader'
+                            >
+                                <Suspense
+                                    fallback={<ChunkLoader message={localize('Please wait, loading dtrader...')} />}
+                                >
+                                    <DTrader />
                                 </Suspense>
                             </div>
                             <div

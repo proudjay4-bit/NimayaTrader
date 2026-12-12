@@ -58,7 +58,12 @@ export function isBotRunning(): boolean {
     return store?.run_panel?.is_running === true || store?.dbot?.is_bot_running === true;
 }
  
-export async function startDemoExecution(opts?: { allowLive?: boolean; risk?: RiskRef }): Promise<ExecutionResult> {
+/**
+ * Starts the built bot on the account that is currently connected. The system
+ * never asks the user to switch or authorise by account type: it trades demo
+ * when a demo account is connected and real when a real account is connected.
+ */
+export async function startExecution(opts?: { risk?: RiskRef }): Promise<ExecutionResult> {
     const runPanel = getRunPanel();
     if (!runPanel) {
         return { ok: false, message: 'Run panel not available.', isDemo: false };
@@ -69,16 +74,6 @@ export async function startDemoExecution(opts?: { allowLive?: boolean; risk?: Ri
     }
  
     const demo = isDemoAccount();
-    // Demo execution stays the default; real money needs an explicit opt-in
-    // from the caller (the analyser's live switch), never a default flag.
-    if (!demo && opts?.allowLive !== true) {
-        return {
-            ok: false,
-            message:
-                'Live trading needs explicit confirmation. Turn on the live trading switch to run this bot on your real account.',
-            isDemo: false,
-        };
-    }
  
     if (!(await waitForStopClear())) {
         return { ok: false, message: 'The previous bot is still stopping. Try again in a moment.', isDemo: demo };
@@ -94,10 +89,9 @@ export async function startDemoExecution(opts?: { allowLive?: boolean; risk?: Ri
     }
  
     try {
-        // The run panel reports actual engine startup, not merely a button click.
-        // Demo runs keep the virtual-account guard; live runs pass through the
-        // explicit confirmation above and start on the real account.
-        const started = await runPanel.onRunButtonClick(demo ? { demoOnly: true } : undefined);
+        // The run panel reports actual engine startup, not merely a button click,
+        // and always places orders on the connected account's API session.
+        const started = await runPanel.onRunButtonClick();
         if (started !== true) {
             return { ok: false, message: 'Execution did not start: the run panel refused or could not start the bot.', isDemo: demo };
         }
@@ -120,9 +114,7 @@ export async function startDemoExecution(opts?: { allowLive?: boolean; risk?: Ri
         const loginid = getClient()?.loginid;
         return {
             ok: true,
-            message: demo
-                ? 'Demo execution started.'
-                : `Live execution started${loginid ? ` on ${loginid}` : ' on the real account'}.`,
+            message: `Execution started${loginid ? ` on ${loginid}` : ''}.`,
             isDemo: demo,
         };
     } catch (e: any) {

@@ -9,9 +9,48 @@ execution, and dashboard/tutorials.
 > Router** single-page app. The commands, build output, and environment variables
 > below differ accordingly.
 
+## Project structure
+
+```text
+my-trading-bot/
+├── public/                      # static assets (logos, icons, SmartCharts copies)
+├── scripts/                     # brand-CSS generator, reset back-test helpers
+├── src/
+│   ├── app/                     # React entry, providers, auth wrapper, i18n
+│   ├── components/
+│   │   ├── ai-architect-panel/  # AI Architect chat + bot builder panel
+│   │   ├── ai-floating-assistant/
+│   │   │   └── analyser/        # NIMAYA AI workspace (digits + reset analysis)
+│   │   ├── digit-distribution/  # last-digit distribution widget
+│   │   ├── floating-panel/      # shared draggable/floating panel primitives
+│   │   ├── layout/              # header, side rail, mobile menu
+│   │   ├── run-panel/  journal/  summary/  transactions/
+│   │   └── shared/  shared_ui/  # theming and reusable UI pieces
+│   ├── external/
+│   │   ├── bot-skeleton/        # bot engine: dbot runtime, api-base, scratch API
+│   │   ├── deriv-core/          # vendored Deriv core helpers (OAuth, config)
+│   │   └── indicators/          # chart indicator implementations
+│   ├── pages/                   # bot-builder, dashboard, digits, chart,
+│   │                            # dtrader tab (vendored template), tutorials
+│   ├── services/
+│   │   ├── ai-architect/        # NLU, planner, Blockly XML, build execution
+│   │   └── digit-analyser/      # market scanning, digit + reset strategy logic
+│   ├── stores/                  # MobX stores (dashboard, run panel, blockly, …)
+│   ├── translations/  types/  utils/  xml/
+│   ├── main.tsx
+│   └── global.d.ts
+├── vendor/dtrader/              # vendored dtrader-template packages (aliased by
+│                                # rsbuild.config.ts; required for the DTrader tab)
+├── brand.config.json            # branding read by scripts/generate-brand-css.js
+├── rsbuild.config.ts            # build config, aliases, env defines, SCSS setup
+├── jest.config.ts  jest.setup.ts
+├── tsconfig.json  babel.config.js  package.json
+└── README.md
+```
+
 ## Prerequisites
 
-- Node.js 18.18 or later
+- Node.js 22 or later (matches the `engines` field in `package.json`)
 
 ## Step 1: Register Your App ID
 
@@ -69,8 +108,9 @@ npm install
 npm run dev
 ```
 
-The app is available at `http://localhost:4003`. (`npm install` and `npm run dev`
-also regenerate brand CSS — see Branding below.)
+The app is available at `http://localhost:4003`. After editing `brand.config.json`,
+run `npm run generate:brand-css` (the production build does this automatically via
+`prebuild`) — see Branding below.
 
 ## Step 4: Build for Production
 
@@ -81,6 +121,14 @@ npm run build
 `npm run build` produces the static frontend in `dist/` (Rsbuild output — there is
 no `.next`/`out`), with SmartCharts engine assets copied into
 `dist/js/smartcharts/`. Deploy the contents of `dist/` to any static host.
+
+## Checks
+
+```bash
+npm run type-check   # tsc --noEmit
+npm run lint         # ESLint (0 errors expected; warnings are pre-existing any-typed vendor code)
+npm test             # Jest suite
+```
 
 ## Google Drive integration (optional)
 

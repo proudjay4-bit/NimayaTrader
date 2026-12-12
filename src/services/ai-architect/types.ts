@@ -1,4 +1,17 @@
-export type Intent = 'build' | 'modify' | 'import_xml' | 'export_xml' | 'test' | 'stop' | 'explain' | 'question';
+export type Intent =
+    | 'build'
+    | 'modify'
+    | 'import_xml'
+    | 'export_xml'
+    | 'test'
+    | 'stop'
+    | 'explain'
+    | 'list_blocks'
+    | 'explain_block'
+    | 'define_block'
+    | 'list_contracts'
+    | 'explain_contract'
+    | 'question';
 
 export interface MarketRef {
     symbol: string;
@@ -13,6 +26,26 @@ export interface ContractRef {
     contractType: string;
     purchaseList: string;
     prediction?: number;
+    /**
+     * Barrier as an absolute price ("1234.56") or a signed offset ("+0.5" /
+     * "-0.5"). Higher/Lower, Touch, Ends, Stays and Spread contracts need it.
+     */
+    barrier?: string;
+    /** Second barrier for two-barrier contracts (Ends/Stays between-outside). */
+    secondBarrier?: string;
+    /** Multiplier value for MULTUP/MULTDOWN. */
+    multiplier?: number;
+    /** Contract-level take profit in account currency (Multiplier/Accumulator). */
+    takeProfit?: number;
+    /** Contract-level stop loss in account currency (Multiplier only). */
+    stopLoss?: number;
+    /** Accumulator growth rate in percent. */
+    growthRate?: number;
+}
+
+export interface HedgeRef {
+    /** The twin leg bought alongside the main contract in the same cycle. */
+    counterpart: ContractRef;
 }
 
 export interface DurationRef {
@@ -77,9 +110,12 @@ export interface StrategyIR {
     raw: string;
     market?: MarketRef;
     contract?: ContractRef;
+    hedge?: HedgeRef;
     stake?: number;
     duration?: DurationRef;
     martingale?: MartingaleRef;
+    /** Live session state seeded into the bot when the analyser rebuilds it. */
+    carry?: { stake: number; losses: number };
     indicators: IndicatorRef[];
     analysis: AnalysisRef[];
     capabilities: CapabilityRef[];

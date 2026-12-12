@@ -17,11 +17,17 @@ import { localize } from '@deriv-com/translations';
 import { useDevice } from '@deriv-com/ui';
 /* [AI] - Analytics event tracking removed - see migrate-docs/MONITORING_PACKAGES.md for re-implementation guide */
 /* [/AI] */
+import DigitDistributionIcon from '@/components/digit-distribution/digit-distribution-icon';
 import ToolbarIcon from './toolbar-icon';
 
 const WorkspaceGroup = observer(() => {
     const { dashboard, toolbar, load_modal, save_modal } = useStore();
-    const { setPreviewOnPopup, setChartModalVisibility, setTradingViewModalVisibility } = dashboard;
+    const {
+        setPreviewOnPopup,
+        setChartModalVisibility,
+        setTradingViewModalVisibility,
+        toggleDigitDistribution,
+    } = dashboard;
     const { has_redo_stack, has_undo_stack, onResetClick, onSortClick, onUndoClick, onZoomInOutClick } = toolbar;
     const { toggleSaveModal } = save_modal;
     const { toggleLoadModal } = load_modal;
@@ -116,6 +122,20 @@ const WorkspaceGroup = observer(() => {
                         />
                     </>
                 )}
+                <div className='vertical-divider' />
+                <ToolbarIcon
+                    popover_message={localize('Digit Distribution')}
+                    icon={
+                        <span
+                            className='toolbar__icon toolbar__icon--digit-distribution'
+                            id='db-toolbar__digit-distribution-button'
+                            data-testid='dt_toolbar_digit_distribution_button'
+                            onClick={toggleDigitDistribution}
+                        >
+                            <DigitDistributionIcon />
+                        </span>
+                    }
+                />
                 <div className='vertical-divider' />
                 <ToolbarIcon
                     popover_message={localize('Undo')}

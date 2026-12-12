@@ -1,7 +1,14 @@
 import { ComponentProps, ReactNode, useMemo } from 'react';
+import { DBOT_TABS } from '@/constants/bot-contents';
 import useThemeSwitcher from '@/hooks/useThemeSwitcher';
+import { useStore } from '@/hooks/useStore';
 import RootStore from '@/stores/root-store';
-import { LabelPairedMessageLinesSmRegularIcon } from '@deriv/quill-icons';
+import { requestDtraderPanel, TDtraderPanel } from '@/utils/dtrader-panels';
+import {
+    LabelPairedMessageLinesSmRegularIcon,
+    StandaloneClockThreeRegularIcon,
+    StandaloneFileRegularIcon,
+} from '@deriv/quill-icons';
 import { LegacyLogout1pxIcon, LegacyTheme1pxIcon } from '@deriv/quill-icons/Legacy';
 import { useTranslations } from '@deriv-com/translations';
 import { ToggleSwitch } from '@deriv-com/ui';
@@ -36,11 +43,29 @@ const useMobileMenuConfig = (
 ) => {
     const { localize } = useTranslations();
     const { is_dark_mode_on, toggleTheme } = useThemeSwitcher();
+    const { dashboard } = useStore() ?? {};
+
+    const openDtraderPanel = (panel: TDtraderPanel) => {
+        dashboard?.setActiveTab(DBOT_TABS.DTRADER);
+        requestDtraderPanel(panel);
+    };
 
     const menuConfig = useMemo((): TMenuConfig[] => {
 
         return [
             [
+                {
+                    as: 'button',
+                    label: localize('Positions'),
+                    LeftComponent: StandaloneClockThreeRegularIcon,
+                    onClick: () => openDtraderPanel('positions'),
+                },
+                {
+                    as: 'button',
+                    label: localize('Reports'),
+                    LeftComponent: StandaloneFileRegularIcon,
+                    onClick: () => openDtraderPanel('reports'),
+                },
                 // ========================================
                 // CUSTOM MENU ITEMS PLACEHOLDER
                 // ========================================

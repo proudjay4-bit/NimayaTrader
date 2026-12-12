@@ -1,5 +1,5 @@
 import type { AnalysisRef, CapabilityRef, ContractRef, DurationRef, IndicatorRef, MarketRef, Modification, RiskRef, StrategyIR } from '../types';
-import { getContractOption } from '../blocks/contract-options';
+import { BARRIER_VALUE, getContractOption, getContractRequirement } from '../blocks/contract-options';
  
 export type PlanAction =
     | { type: 'question'; text: string }
@@ -55,9 +55,35 @@ function validateValues(ir: StrategyIR): string[] {
             errors.push('Prediction must be a whole digit from 0 to 9.');
     };
     const contract = (value: ContractRef) => {
-        if (PREDICTION_CONTRACTS.has(value.purchaseList.toUpperCase()) || PREDICTION_CONTRACTS.has(value.contractType.toUpperCase()))
+        const requirement = getContractRequirement(value.tradeType, value.purchaseList);
+        if (requirement?.kind === 'digit') {
+            if (value.prediction === undefined) errors.push(`${requirement.label} needs a digit from ${requirement.min} to ${requirement.max}.`);
+            else if (typeof value.prediction !== 'number' || !Number.isInteger(value.prediction) || value.prediction < requirement.min! || value.prediction > requirement.max!)
+                errors.push(`${requirement.label} digit must be a whole digit from ${requirement.min} to ${requirement.max}.`);
+        } else if (requirement?.kind === 'tick') {
+            if (value.prediction === undefined) errors.push(`${requirement.label} needs a tick number from 0 to 9.`);
+            else if (typeof value.prediction !== 'number' || !Number.isInteger(value.prediction) || value.prediction < 0 || value.prediction > 9)
+                errors.push(`${requirement.label} tick number must be a whole digit from 0 to 9.`);
+        } else if (requirement?.kind === 'barrier') {
+            if (!value.barrier) errors.push(`${requirement.label} needs a barrier, for example +0.5 (offset) or an absolute price.`);
+            else if (!BARRIER_VALUE.test(value.barrier)) errors.push(`${requirement.label} barrier must be a number such as +0.5 or 1234.56.`);
+        } else if (requirement?.kind === 'range') {
+            if (!value.barrier || !value.secondBarrier) errors.push(`${requirement.label} needs low and high barriers, for example -20 and +20.`);
+            else if (!BARRIER_VALUE.test(value.barrier) || !BARRIER_VALUE.test(value.secondBarrier))
+                errors.push(`${requirement.label} barriers must be numbers such as -20 and +20.`);
+        } else if (requirement?.kind === 'multiplier') {
+            positive(value.multiplier, 'Multiplier');
+        } else if (requirement?.kind === 'growth') {
+            positive(value.growthRate, 'Accumulator growth rate');
+            if (value.growthRate !== undefined && (value.growthRate as number) > 100) errors.push('Accumulator growth rate must be 100% or less.');
+        } else if (PREDICTION_CONTRACTS.has(value.purchaseList.toUpperCase()) || PREDICTION_CONTRACTS.has(value.contractType.toUpperCase())) {
             prediction(value.prediction);
-        else if (value.prediction !== undefined) prediction(value.prediction);
+        } else if (value.prediction !== undefined) prediction(value.prediction);
+        // Leg params on non-main contracts still have to be well-formed.
+        if (value.barrier && !BARRIER_VALUE.test(value.barrier)) errors.push(`Barrier ${value.barrier} must be a number such as +0.5 or 1234.56.`);
+        if (value.secondBarrier && !BARRIER_VALUE.test(value.secondBarrier)) errors.push(`Second barrier ${value.secondBarrier} must be a number such as +0.5 or 1234.56.`);
+        if (value.takeProfit !== undefined) positive(value.takeProfit, 'Contract take profit');
+        if (value.stopLoss !== undefined) positive(value.stopLoss, 'Contract stop loss');
     };
     const duration = (value: DurationRef) => {
         positive(value.value, 'Duration');
@@ -92,6 +118,23 @@ function validateValues(ir: StrategyIR): string[] {
                 errors.push('Entry scanner ticks must be a whole number from 2 to 100.');
             scan('Entry scanner');
         }
+        if (value.slug === 'entry_digit_pattern') {
+            const ticks = value.params.ticks;
+            const under = value.params.under;
+            const above = value.params.above;
+            const threshold = value.params.threshold;
+            if (typeof ticks !== 'number' || !Number.isInteger(ticks) || ticks < 2 || ticks > 100)
+                errors.push('Digit pattern window must be a whole number from 2 to 100.');
+            if (typeof under !== 'number' || !Number.isInteger(under) || under < 0 || under > (ticks as number))
+                errors.push('Digit pattern under count must be a whole number inside the window.');
+            if (typeof above !== 'number' || !Number.isInteger(above) || above < 0 || above > (ticks as number))
+                errors.push('Digit pattern above count must be a whole number inside the window.');
+            if (typeof threshold !== 'number' || !Number.isInteger(threshold) || threshold < 0 || threshold > 9)
+                errors.push('Digit pattern threshold must be a whole digit from 0 to 9.');
+            if (value.params.mode !== undefined && !['at_least', 'above'].includes(String(value.params.mode)))
+                errors.push('Digit pattern above mode must be at least or strictly above.');
+            scan('Digit pattern');
+        }
         const barrierOk = (value: unknown) =>
             typeof value === 'number' ? Number.isFinite(value) : typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value.trim());
         const leg = (contract: unknown, digit: unknown, barrier: unknown, barrier2: unknown, label: string) => {
@@ -122,13 +165,38 @@ function validateValues(ir: StrategyIR): string[] {
             const count = value.params.count;
             if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 50)
                 errors.push('Bulk size must be a whole number from 1 to 50.');
-            leg(value.params.contract, value.params.digit, value.params.barrier, value.params.barrier2, 'Bulk contract');
+            // The bulk leg inherits the Trade parameters prediction when its own
+            // digit is blank, so validate that digit.
+            leg(
+                value.params.contract,
+                value.params.digit ?? ir.contract?.prediction,
+                value.params.barrier,
+                value.params.barrier2,
+                'Bulk contract'
+            );
         }
     };
  
     if (ir.stake !== undefined) positive(ir.stake, 'Stake');
     if (ir.duration) duration(ir.duration);
     if (ir.contract) contract(ir.contract);
+    if (ir.hedge) {
+        contract(ir.hedge.counterpart);
+        const leg = ir.contract;
+        const twin = ir.hedge.counterpart;
+        if (
+            leg &&
+            leg.contractType === twin.contractType &&
+            leg.prediction === twin.prediction &&
+            leg.barrier === twin.barrier &&
+            leg.secondBarrier === twin.secondBarrier
+        ) {
+            errors.push('The two twin legs must differ in contract type, digit or barriers.');
+        }
+    }
+    if (ir.martingale && (ir.contract?.tradeType === 'multiplier' || ir.contract?.tradeType === 'accumulator')) {
+        errors.push('Martingale is not supported with multiplier or accumulator trade options.');
+    }
     if (ir.martingale) martingale(ir.martingale);
     risk(ir.risk);
     for (const cap of ir.capabilities) capability(cap);
@@ -170,7 +238,7 @@ export function planStrategy(ir: StrategyIR): Plan {
     const ensureContract = () => {
         if (ir.contract) actions.push({ type: 'set_contract', contract: ir.contract });
         else if (!missing.some(m => m.toLowerCase().includes('contract') || m.toLowerCase().includes('trade type'))) {
-            missing.push('What contract type should the bot trade (e.g. Rise/Fall, Digit Over/Under)?');
+            missing.push('What contract type should the bot trade? Even and Odd are contract types; Matches/Differs, Over/Under and Rise/Fall also work. Ask me to list every contract type.');
         }
     };
  
@@ -178,8 +246,9 @@ export function planStrategy(ir: StrategyIR): Plan {
         case 'build': {
             ensureMarket();
             ensureContract();
+            const noExpiry = ir.contract?.tradeType === 'multiplier' || ir.contract?.tradeType === 'accumulator';
             if (ir.duration) actions.push({ type: 'set_duration', duration: ir.duration });
-            else missing.push('What trade duration should the bot use (e.g. 5 ticks)?');
+            else if (!noExpiry) missing.push('What trade duration should the bot use (e.g. 5 ticks)?');
  
             if (ir.stake !== undefined) actions.push({ type: 'set_stake', stake: ir.stake });
             else missing.push('What stake amount should the bot use?');

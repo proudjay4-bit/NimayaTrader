@@ -8,7 +8,15 @@ import { clamp01, countDigits, tail, wilsonInterval } from './stats';
  * never from hand-set confidence. The UI never sees model names or weights.
  */
  
-export const ENSEMBLE_MODEL_IDS = ['bayesian', 'markov', 'frequency', 'ewma', 'pattern', 'reversion'] as const;
+export const ENSEMBLE_MODEL_IDS = [
+    'bayesian',
+    'markov',
+    'frequency',
+    'ewma',
+    'pattern',
+    'reversion',
+    'parity',
+] as const;
 export type EnsembleModelId = (typeof ENSEMBLE_MODEL_IDS)[number];
  
 /** Ticks used as the current-behaviour window for the forecast. */
@@ -164,6 +172,36 @@ const patternDistribution = (history: number[]): number[] | null => {
     return null;
 };
  
+/**
+ * Parity of the next tick: when the last digit was even, how often the next
+ * one was even too. This is the only model that speaks directly to the Even
+ * and Odd contracts, so the parity split also distributes its mass inside each
+ * group by recent digit shares.
+ */
+const parityDistribution = (history: number[]): number[] | null => {
+    if (history.length < 40) return null;
+    const sample = tail(history, ENSEMBLE_HISTORY_LIMIT);
+    const current = sample[sample.length - 1] % 2;
+    let even_hits = 0;
+    let total = 0;
+    for (let index = 1; index < sample.length; index++) {
+        if (sample[index - 1] % 2 !== current) continue;
+        total += 1;
+        if (sample[index] % 2 === 0) even_hits += 1;
+    }
+    // A Beta prior worth ten even and ten odd observations stops a thin parity
+    // row from claiming a strong next-tick bias.
+    const p_even = (even_hits + 10) / (total + 20);
+    const inside = smooth(decayedCounts(tail(sample, ENSEMBLE_BASE_SAMPLES), 120), 0.5);
+    const even_weight = [0, 2, 4, 6, 8].reduce((sum, digit) => sum + inside[digit], 0);
+    const odd_weight = 1 - even_weight;
+    const split = (digit: number, mass: number, group_mass: number): number =>
+        (mass * (group_mass > 0 ? inside[digit] / group_mass : 0.2));
+    return DIGITS.map(digit =>
+        digit % 2 === 0 ? split(digit, p_even, even_weight) : split(digit, 1 - p_even, odd_weight)
+    );
+};
+
 const PREDICTORS: Record<EnsembleModelId, (history: number[]) => number[] | null> = {
     bayesian: bayesianDistribution,
     markov: markovDistribution,
@@ -171,6 +209,7 @@ const PREDICTORS: Record<EnsembleModelId, (history: number[]) => number[] | null
     ewma: ewmaDistribution,
     pattern: patternDistribution,
     reversion: history => (history.length < 40 ? null : buildReversionDistribution(history)),
+    parity: parityDistribution,
 };
  
 /**
@@ -195,11 +234,11 @@ export const predictWithWeights = (
 };
  
 const REGIME_TRUST: Record<RegimeLabel, Record<EnsembleModelId, number>> = {
-    stable: { bayesian: 1, markov: 1, frequency: 0.9, ewma: 0.9, pattern: 1, reversion: 0.7 },
-    changing: { bayesian: 0.8, markov: 0.9, frequency: 0.6, ewma: 1.2, pattern: 1.1, reversion: 0.4 },
-    high_variability: { bayesian: 1, markov: 0.7, frequency: 0.6, ewma: 0.9, pattern: 0.5, reversion: 0.5 },
-    low_variability: { bayesian: 0.8, markov: 0.5, frequency: 0.5, ewma: 0.5, pattern: 0.3, reversion: 0.6 },
-    unreliable: { bayesian: 0.4, markov: 0.4, frequency: 0.4, ewma: 0.4, pattern: 0.4, reversion: 0.4 },
+    stable: { bayesian: 1, markov: 1, frequency: 0.9, ewma: 0.9, pattern: 1, reversion: 0.7, parity: 0.9 },
+    changing: { bayesian: 0.8, markov: 0.9, frequency: 0.6, ewma: 1.2, pattern: 1.1, reversion: 0.4, parity: 1.1 },
+    high_variability: { bayesian: 1, markov: 0.7, frequency: 0.6, ewma: 0.9, pattern: 0.5, reversion: 0.5, parity: 0.6 },
+    low_variability: { bayesian: 0.8, markov: 0.5, frequency: 0.5, ewma: 0.5, pattern: 0.3, reversion: 0.6, parity: 0.4 },
+    unreliable: { bayesian: 0.4, markov: 0.4, frequency: 0.4, ewma: 0.4, pattern: 0.4, reversion: 0.4, parity: 0.4 },
 };
  
 const REGIME_RELIABILITY = {
@@ -518,10 +557,18 @@ export const buildEnsemble = (input: number[], options: EnsembleOptions = {}): E
         };
     });
  
+    // A model earns weight only when it actually beat the uniform forecast.
+    // Brier skill and log-loss skill are blended, and a model whose published
+    // confidence was miscalibrated keeps less of that skill, so a lucky score
+    // from an overconfident model cannot dominate the blend.
     const raw = model_scores.map(score => {
         if (!score.available) return 0;
-        const skill = Math.max(0, UNIFORM_BRIER - score.brier) + 0.0015;
-        return skill * REGIME_TRUST[regime.label][score.id];
+        const brier_skill = Math.max(0, (UNIFORM_BRIER - score.brier) / UNIFORM_BRIER);
+        if (!(brier_skill > 0)) return 0;
+        const log_skill = Math.max(0, (UNIFORM_LOG_LOSS - score.log_loss) / UNIFORM_LOG_LOSS);
+        const calibration = 1 - Math.min(0.8, score.calibration / 0.25);
+        const signal = (0.7 * brier_skill + 0.3 * log_skill) * calibration + 0.0005;
+        return signal * REGIME_TRUST[regime.label][score.id];
     });
     const raw_total = raw.reduce((sum, value) => sum + value, 0);
     const weights = zeroWeights();

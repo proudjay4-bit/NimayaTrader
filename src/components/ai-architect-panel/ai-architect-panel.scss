@@ -2,7 +2,9 @@
     position: fixed;
     top: 72px;
     right: 16px;
-    bottom: 16px;
+    /* Explicit height (not top+bottom) so the panel keeps its size once a
+       drag switches it from right/bottom anchoring to left/top. */
+    height: calc(100vh - 88px);
     z-index: 850;
     width: min(380px, calc(100vw - 32px));
     display: flex;
@@ -23,6 +25,13 @@
         background: linear-gradient(135deg, #1f232b 0%, #2b3140 100%);
         color: #fff;
         flex-shrink: 0;
+        cursor: grab;
+        user-select: none;
+        touch-action: none;
+
+        &:active {
+            cursor: grabbing;
+        }
     }
 
     &__brand {
@@ -339,11 +348,15 @@
 }
 
 @media (max-width: 768px) {
+    // Compact floating card on phones, matching the NIMAYA AI panel: the old
+    // full-height sizing made the chat cover the whole trader workspace.
     .ai-architect {
-        top: 60px;
-        right: 8px;
-        left: 8px;
-        bottom: 8px;
-        width: auto;
+        top: auto;
+        right: 12px;
+        bottom: 8.8rem;
+        left: auto;
+        height: min(540px, 62vh);
+        min-height: 360px;
+        width: min(420px, calc(100vw - 36px));
     }
 }

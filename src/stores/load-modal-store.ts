@@ -13,7 +13,7 @@ import { inject_workspace_options, updateXmlValues } from '@/external/bot-skelet
 import { isDbotRTL } from '@/external/bot-skeleton/utils/workspace';
 import { TStores } from '@deriv/stores/types';
 import { localize } from '@deriv-com/translations';
-import { TStrategy } from 'Types';
+import { TStrategy } from '@/types';
 /* [AI] - Analytics event tracking removed - see migrate-docs/MONITORING_PACKAGES.md for re-implementation guide */
 /* [/AI] */
 import { tabs_title } from '../constants/load-modal';

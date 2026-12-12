@@ -40,6 +40,24 @@ export function getCurrentXml(): string {
     return (window as any).Blockly.Xml.domToPrettyText(dom);
 }
  
+// New bots leave the bulk DIGIT blank so the block inherits the trade options
+// PREDICTION at runtime. Older XML still carries an explicit bulk DIGIT; the
+// trade options block creates its own default prediction shadow (1) when the
+// mutation declares one and the XML deserializer only records <shadow> values
+// via setShadowDom, so align the live PREDICTION input with that legacy digit.
+function reconcileTradeOptionsPrediction(workspace: any) {
+    const blocks = workspace.getAllBlocks();
+    const bulk = blocks.find((b: any) => b.type === 'ai_bulk_purchase');
+    const options = blocks.find((b: any) => b.type === 'trade_definition_tradeoptions');
+    if (!bulk || !options) return;
+    // A blank bulk digit must inherit the prediction untouched (Number('') is 0).
+    const raw = String(bulk.getFieldValue?.('DIGIT') ?? '').trim();
+    if (!/^\d$/.test(raw)) return;
+    const input = options.getInput('PREDICTION');
+    const target = input?.connection?.targetBlock?.();
+    if (target?.getField?.('NUM')) target.setFieldValue(raw, 'NUM');
+}
+
 export function loadStrategyIntoWorkspace(ir: StrategyIR): WorkspaceLoadResult {
     try {
         const xml = strategyToXml(ir);
@@ -66,6 +84,7 @@ export function loadXmlIntoWorkspace(xml: string, risk?: RiskRef): WorkspaceLoad
         Blockly.Events.setGroup(`dbot-load${Date.now()}`);
         try {
             Blockly.Xml.clearWorkspaceAndLoadFromXml(dom, workspace);
+            reconcileTradeOptionsPrediction(workspace);
             workspace.cleanUp();
             const loadedXml = getCurrentXml();
             const loadedValidation = validateXml(loadedXml, risk);
@@ -116,8 +135,9 @@ export function applyModification(mod: Modification): { ok: boolean; message: st
             if (!tradeOptions) return { ok: false, message: 'Trade options block not found.' };
             const amountTarget = tradeOptions.getInput('AMOUNT')?.connection?.targetBlock?.();
             if (amountTarget && amountTarget.type === 'variables_get') {
-                // Martingale: the stake is a variable. Update every plain-number assignment
-                // (the run-once initialization and the win-reset) so the base stake changes.
+                // Martingale: the stake is a variable seeded once at start; the
+                // base stake may itself live in `base_stake`, so follow the
+                // initialization chain and update the numeric assignment.
                 const varName = amountTarget.getFieldValue('VAR');
                 let updated = 0;
                 for (const b of workspace.getAllBlocks()) {
@@ -126,6 +146,16 @@ export function applyModification(mod: Modification): { ok: boolean; message: st
                     if (valueBlock && valueBlock.type === 'math_number' && valueBlock.getField('NUM')) {
                         valueBlock.setFieldValue(String(stake), 'NUM');
                         updated += 1;
+                    } else if (valueBlock && valueBlock.type === 'variables_get') {
+                        const source = valueBlock.getFieldValue('VAR');
+                        for (const seed of workspace.getAllBlocks()) {
+                            if (seed.type !== 'variables_set' || seed.getFieldValue('VAR') !== source) continue;
+                            const seedValue = seed.getInput('VALUE')?.connection?.targetBlock?.();
+                            if (seedValue?.type === 'math_number' && seedValue.getField('NUM')) {
+                                seedValue.setFieldValue(String(stake), 'NUM');
+                                updated += 1;
+                            }
+                        }
                     }
                 }
                 if (updated === 0) return { ok: false, message: 'Could not locate the base stake assignment.' };
@@ -172,6 +202,23 @@ export function applyModification(mod: Modification): { ok: boolean; message: st
             if (mutation) {
                 mutation.setAttribute('has_prediction', 'true');
                 tradeOptions.domToMutation?.(mutation);
+            }
+            const predictionTarget = tradeOptions.getInput('PREDICTION')?.connection?.targetBlock?.();
+            if (predictionTarget?.type === 'variables_get') {
+                // New bots read the seeded prediction variable: update its seed
+                // so trade options, the bulk leg and the entry gates follow.
+                const varName = predictionTarget.getFieldValue('VAR');
+                let updated = 0;
+                for (const b of workspace.getAllBlocks()) {
+                    if (b.type !== 'variables_set' || b.getFieldValue('VAR') !== varName) continue;
+                    const valueBlock = b.getInput('VALUE')?.connection?.targetBlock?.();
+                    if (valueBlock && valueBlock.type === 'math_number' && valueBlock.getField('NUM')) {
+                        valueBlock.setFieldValue(String(prediction), 'NUM');
+                        updated += 1;
+                    }
+                }
+                if (updated === 0) return { ok: false, message: 'Could not locate the prediction seed assignment.' };
+                return { ok: true, message: `Prediction updated to ${prediction}; trade options and entry gates follow it.` };
             }
             setShadowNumber(workspace, 'trade_definition_tradeoptions', 'PREDICTION', prediction);
             return { ok: true, message: `Prediction updated to ${prediction}.` };

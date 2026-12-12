@@ -1,5 +1,6 @@
 import type { ScanCandidate } from './scan';
 import { MIN_OBSERVATIONS } from './data-status';
+import { isDigitStatsRule } from './logic';
  
 export type ExecutionMode = 'manual' | 'automatic';
  
@@ -22,8 +23,6 @@ export type RiskSettings = {
     stop_loss: number;
     /** Manual trading waits for RUN BOT; automatic starts after a fresh signal. */
     execution_mode: ExecutionMode;
-    /** Explicit opt-in for placing trades on a real (non-virtual) account. */
-    live_execution: boolean;
     /** When false the bot buys immediately instead of waiting for the entry digit. */
     use_entry_digit: boolean;
     /** Re-run the analysis after a number of settled trades during a session. */
@@ -47,7 +46,6 @@ export const DEFAULT_RISK: RiskSettings = {
     take_profit: 5,
     stop_loss: 10,
     execution_mode: 'manual',
-    live_execution: false,
     use_entry_digit: true,
     auto_rescan: false,
     rescan_after: 2,
@@ -62,13 +60,32 @@ export const DEFAULT_RISK: RiskSettings = {
  * so the contract window matches the horizon the evidence was tested on.
  */
 export const effectiveDuration = (risk: RiskSettings, candidate: ScanCandidate | null | undefined): number =>
-    risk.duration_mode === 'auto' && candidate ? candidate.suggested_duration : risk.duration_ticks;
+    // MODE 4 Over 2 always expires after one tick, as the strategy specifies.
+    candidate?.logic?.mode === 'over2'
+        ? 1
+        : risk.duration_mode === 'auto' && candidate
+          ? candidate.suggested_duration
+          : risk.duration_ticks;
+
+/**
+ * Stake the bot must trade after a losing streak. Every analyser restart (the
+ * bot's own stop-loss segment, an engine stop or a rescan) rebuilds the bot and
+ * re-runs "Run once at start", which would otherwise reset the stake to the
+ * base stake and silently swallow the martingale recovery mid-session.
+ */
+export const recoveryStake = (risk: RiskSettings, consecutive_losses: number): number => {
+    const streak = Math.max(0, Math.floor(consecutive_losses));
+    const factor = risk.martingale > 1 ? risk.martingale : 1;
+    const after = risk.martingale_after_losses > 1 ? risk.martingale_after_losses : 1;
+    // The bot scales the stake once the loss streak reaches the configured
+    // threshold, and again after every following loss.
+    const crossings = factor > 1 ? Math.max(0, streak - after + 1) : 0;
+    return Number((risk.stake * Math.pow(factor, crossings)).toFixed(2));
+};
  
 export type RiskContext = {
     balance: number | null;
     is_demo: boolean;
-    /** The user turned on real-account execution for this session. */
-    live_authorized: boolean;
     signal_age_ms: number;
     sample_size: number;
     reliability: number;
@@ -83,10 +100,10 @@ export type RiskCheck = {
 const finite = (value: number): boolean => Number.isFinite(value);
  
 /**
- * Runs before RUN BOT. Configuration errors, missing evidence and real-account
- * execution without the live switch stay blocking. On demo, signals that did
- * not clear every validation gate (`estimated`/`unpriced`) remain runnable
- * with explicit warnings, so quote availability can never hide the analysis.
+ * Runs before RUN BOT. Configuration errors and missing evidence stay
+ * blocking. The account type never gates execution: the engine trades the
+ * connected account, and signals that did not clear every validation gate
+ * (`estimated`/`unpriced`) remain runnable with explicit warnings.
  */
 export const validateRisk = (
     risk: RiskSettings,
@@ -96,12 +113,32 @@ export const validateRisk = (
     const blocking: string[] = [];
     const warnings: string[] = [];
  
-    if (!context.is_demo && !context.live_authorized) {
-        blocking.push('Real-account execution requires the live trading switch to be turned on.');
-    }
     if (!candidate) {
         blocking.push('There is no scanned signal to execute.');
         return { ok: false, blocking, warnings };
+    }
+    const stats_rule = isDigitStatsRule(candidate.logic?.mode);
+    if (stats_rule && !candidate.logic?.validated) {
+        if (candidate.logic?.mode === 'differs_pairs') {
+            // Each Differs lane waits for its own activation range and a
+            // strictly lower digit of its pair; a tie means no trade.
+            blocking.push(
+                'The Differs strategy is not active yet. Wait until the most appearing digit reaches the strategy range and one digit of its pair appears less than the other.'
+            );
+        } else if (candidate.logic?.mode === 'over2') {
+            // Both Over 2 lanes need two of digits 0, 1, 2 below 10% plus
+            // their own most-digit condition before the entry scanner runs.
+            blocking.push(
+                'The Over 2 strategy is not active yet. Wait until at least two of digits 0, 1, 2 are below 10% and the strategy’s most-digit condition holds.'
+            );
+        } else {
+            // The rule waits for exactly one most appearing and one second most
+            // appearing digit inside its gap band; a tie or an out-of-band gap
+            // means no trade yet.
+            blocking.push(
+                'The top two digits are not settled yet. Wait for the 1000-tick percentages to settle on one most appearing and one second most appearing digit.'
+            );
+        }
     }
  
     if (!finite(risk.stake) || risk.stake < 0.35) {
@@ -194,7 +231,7 @@ export const validateRisk = (
 
     if (context.signal_age_ms > 120000) {
         if (context.is_demo) {
-            warnings.push('The scan is older than two minutes; demo runs are allowed but the market may have moved.');
+            warnings.push('The scan is older than two minutes; the run is allowed but the market may have moved.');
         } else {
             blocking.push('The scan is older than two minutes. Run the analysis again.');
         }
@@ -211,32 +248,36 @@ export const validateRisk = (
             blocking.push('Model reliability is below the execution minimum.');
         }
     }
-    if (!candidate.priced || candidate.break_even === null) {
-        if (demo_lenient) {
-            warnings.push('No live payout quote is available; the broker will price this contract at purchase.');
-        } else {
-            blocking.push('No live payout quote is available.');
+    // The top-two Matches rule is decided by the digits' own percentages, so
+    // the payout quote and its break-even never block or warn on it.
+    if (!stats_rule) {
+        if (!candidate.priced || candidate.break_even === null) {
+            if (demo_lenient) {
+                warnings.push('No live payout quote is available; the broker will price this contract at purchase.');
+            } else {
+                blocking.push('No live payout quote is available.');
+            }
+        } else if (candidate.probability <= candidate.break_even) {
+            if (best_effort) {
+                warnings.push('The estimated probability is at or below break-even, so this run is expected to lose on average.');
+            } else {
+                blocking.push('The estimated win probability is not above break-even.');
+            }
+        } else if (candidate.probability_low <= candidate.break_even) {
+            warnings.push('The 95% interval touches break-even, so this edge is not statistically certain.');
         }
-    } else if (candidate.probability <= candidate.break_even) {
-        if (best_effort) {
-            warnings.push('The estimated probability is at or below break-even, so this run is expected to lose on average.');
-        } else {
-            blocking.push('The estimated win probability is not above break-even.');
-        }
-    } else if (candidate.probability_low <= candidate.break_even) {
-        warnings.push('The 95% interval touches break-even, so this edge is not statistically certain.');
-    }
-    if (candidate.expected_value === null || candidate.expected_value <= 0) {
-        if (best_effort) {
-            warnings.push('Expected value is not positive at the quoted price, so this run is expected to lose on average.');
-        } else {
-            blocking.push('Expected value is not positive at the quoted price.');
+        if (candidate.expected_value === null || candidate.expected_value <= 0) {
+            if (best_effort) {
+                warnings.push('Expected value is not positive at the quoted price, so this run is expected to lose on average.');
+            } else {
+                blocking.push('Expected value is not positive at the quoted price.');
+            }
         }
     }
     if (candidate.tier === 'estimated') {
         warnings.unshift('Estimated signal: the edge is not statistically validated.');
     } else if (candidate.tier === 'unpriced') {
-        warnings.unshift('Unpriced signal: no live quote backs this edge; this is a best-effort demo run.');
+        warnings.unshift('Unpriced signal: no live quote backs this edge; this is a best-effort run.');
     }
  
     return { ok: blocking.length === 0, blocking, warnings };

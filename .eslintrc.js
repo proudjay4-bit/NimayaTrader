@@ -32,6 +32,13 @@ module.exports = {
         'react/prop-types': 'off',
         '@typescript-eslint/no-explicit-any': 'warn',
         '@typescript-eslint/no-var-requires': 'off',
+        // 101 vendored bot files deliberately opt out of type checking (upstream
+        // type gaps); tsc still validates every other file. ts-ignore stays banned.
+        '@typescript-eslint/ban-ts-comment': ['error', { 'ts-nocheck': false }],
+        '@typescript-eslint/no-unused-vars': [
+            'error',
+            { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrors: 'none' },
+        ],
     },
     overrides: [
         {

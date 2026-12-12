@@ -14,16 +14,28 @@ export type ScanSample = {
  
 export type ScanQuote = { ask_price: number; payout: number } | null;
  
-/** The four analysis families the scanner evaluates on every market. */
-export const SCAN_FAMILIES = ['DIGITMATCH', 'DIGITDIFF', 'DIGITOVER', 'DIGITUNDER'] as const;
+/** The six analysis families the scanner evaluates on every market. */
+export const SCAN_FAMILIES = [
+    'DIGITMATCH',
+    'DIGITDIFF',
+    'DIGITOVER',
+    'DIGITUNDER',
+    'DIGITEVEN',
+    'DIGITODD',
+] as const;
 export type ScanFamily = (typeof SCAN_FAMILIES)[number];
 export type FamilyScope = 'ALL' | ScanFamily;
+
+/** Families that win or lose on a digit group rather than a barrier digit. */
+export const isGroupFamily = (contract: DigitContract): boolean =>
+    contract === 'DIGITEVEN' || contract === 'DIGITODD';
  
 /**
  * A family is in scope when present. Over and Under carry the one barrier the
  * user chose; Matches and Differs always carry `all` because their evidence is
- * judged on every digit, not on one pre-selected digit. Empty means every
- * family and every barrier, which is the unconstrained scan.
+ * judged on every digit, not on one pre-selected digit. Even and Odd have no
+ * target digit, so they also carry `all`; the digit group defines the contract.
+ * Empty means every family and every barrier, which is the unconstrained scan.
  */
 export type ScanTarget = number | 'all';
 export type ScanTargets = Partial<Record<ScanFamily, ScanTarget>>;
@@ -73,7 +85,8 @@ export type ScanCandidate = {
     symbol: string;
     market_name: string;
     contract: DigitContract;
-    target: number;
+    /** Barrier / predicted digit; null for Even and Odd, which have no digit target. */
+    target: number | null;
     label: string;
     probability: number;
     probability_low: number;
@@ -101,6 +114,8 @@ export type ScanCandidate = {
     entry_verified?: boolean;
     /** Contract duration the analysis recommends for this candidate, 1–10 ticks. */
     suggested_duration: number;
+    /** Runs the analysis recommends for one segment, when the rule fixes them. */
+    suggested_runs?: number;
     /** Evidence behind the suggested duration. */
     duration_basis: DurationBasis;
     last_digit: number | null;
@@ -144,6 +159,8 @@ const emptyFamilies = (): Record<ScanFamily, ScanCandidate[]> => ({
     DIGITDIFF: [],
     DIGITOVER: [],
     DIGITUNDER: [],
+    DIGITEVEN: [],
+    DIGITODD: [],
 });
  
 /** Barriers that can actually settle as a win; strict comparison excludes 9/0. */
@@ -285,7 +302,13 @@ const buildFamilyCandidates = (
     horizon?: number,
     auto_duration?: boolean
 ): ScanCandidate[] => {
-    const barriers = targets?.length ? targets : barrierTargets(contract);
+    // Even and Odd have no barrier digit: one candidate per market covers the
+    // whole group. Matches, Differs, Over and Under keep their barrier logic.
+    const barriers: (number | null)[] = isGroupFamily(contract)
+        ? [null]
+        : targets?.length
+          ? targets
+          : barrierTargets(contract);
     const stability = Math.max(
         0,
         Math.min(1, 0.6 * ensemble.agreement + 0.4 * (1 - ensemble.regime.divergence / 0.25))
@@ -302,7 +325,7 @@ const buildFamilyCandidates = (
         const wins = tested.reduce((sum, digit) => sum + (digits.includes(digit) ? 1 : 0), 0);
         const test = proportionTest(wins, tested.length || 1, baseline, 'two-sided');
         const entry =
-            contract === 'DIGITDIFF'
+            contract === 'DIGITDIFF' && target !== null
                 ? diffEntryPlan(target, sample.digits, distribution, entry_horizon)
                 : frequencyEntryPlan(digits, distribution, ensemble.favourite_digit);
         return {
@@ -310,7 +333,7 @@ const buildFamilyCandidates = (
             market_name: sample.name || sample.symbol,
             contract,
             target,
-            label: `${CONTRACT_LABELS[contract]} ${target}`,
+            label: target === null ? CONTRACT_LABELS[contract] : `${CONTRACT_LABELS[contract]} ${target}`,
             probability,
             probability_low: interval.low,
             probability_high: interval.high,
@@ -474,18 +497,28 @@ export const candidateGate = (
             ).toFixed(1)}% minimum.`
         );
     }
-    if (!candidate.priced || candidate.break_even === null) {
-        reasons.push('No live payout quote is available for this market.');
-    } else {
-        if (candidate.probability <= candidate.break_even + options.min_edge) {
-            reasons.push(
-                `Estimated ${(candidate.probability * 100).toFixed(2)}% does not exceed break-even ${(
-                    candidate.break_even * 100
-                ).toFixed(2)}%.`
-            );
-        }
-        if (candidate.expected_value === null || candidate.expected_value <= 0) {
-            reasons.push('Expected value is not positive at the quoted price.');
+    // The top-two, matches-gap and Differs pair rules are decided by the
+    // digits' own percentages, so the payout quote neither validates nor
+    // refuses them.
+    const stats_rule =
+        candidate.logic?.mode === 'top_two' ||
+        candidate.logic?.mode === 'matches_gap' ||
+        candidate.logic?.mode === 'differs_pairs' ||
+        candidate.logic?.mode === 'over2';
+    if (!stats_rule) {
+        if (!candidate.priced || candidate.break_even === null) {
+            reasons.push('No live payout quote is available for this market.');
+        } else {
+            if (candidate.probability <= candidate.break_even + options.min_edge) {
+                reasons.push(
+                    `Estimated ${(candidate.probability * 100).toFixed(2)}% does not exceed break-even ${(
+                        candidate.break_even * 100
+                    ).toFixed(2)}%.`
+                );
+            }
+            if (candidate.expected_value === null || candidate.expected_value <= 0) {
+                reasons.push('Expected value is not positive at the quoted price.');
+            }
         }
     }
     return { ok: reasons.length === 0, reasons };
@@ -513,15 +546,28 @@ export const classifyCandidate = (
     options: GateOptions = DEFAULT_GATE,
     q = DEFAULT_Q
 ): ScanCandidate => {
-    if (!candidate.priced) return { ...candidate, tier: 'unpriced' };
+    const stats_rule =
+        candidate.logic?.mode === 'top_two' ||
+        candidate.logic?.mode === 'matches_gap' ||
+        candidate.logic?.mode === 'differs_pairs' ||
+        candidate.logic?.mode === 'over2';
+    if (!candidate.priced && !stats_rule) return { ...candidate, tier: 'unpriced' };
     const gate = ensemble
         ? candidateGate(candidate, ensemble, options)
         : { ok: false, reasons: ['No model output was produced for this market.'] };
-    const significant = candidate.edge_q !== null && candidate.edge_q <= q;
+    const significant = stats_rule
+        ? Boolean(candidate.logic?.validated)
+        : candidate.edge_q !== null && candidate.edge_q <= q;
     const quality_reasons = gate.reasons.slice();
     if (gate.ok && !significant) {
         quality_reasons.push(
-            'The measured edge is not significant after correcting for every market and barrier tested.'
+            stats_rule
+                ? candidate.logic?.mode === 'differs_pairs'
+                    ? 'The Differs pair rule is not active yet: the most appearing digit is outside the lane range or the pair is tied.'
+                    : candidate.logic?.mode === 'over2'
+                      ? 'The Over 2 strategy is not active yet: at least two of digits 0, 1, 2 must sit below 10% together with the mode’s most-digit condition.'
+                      : 'The top-two digits are not settled on a unique most and second most appearing digit yet.'
+                : 'The measured edge is not significant after correcting for every market and barrier tested.'
         );
     }
     return {
@@ -571,6 +617,12 @@ export const rankCandidates = (candidates: ScanCandidate[]): ScanCandidate[] =>
     candidates
         .slice()
         .sort((a, b) => {
+            // A market that has not streamed the evidence minimum can never
+            // outrank a fully sampled one: it would become the best signal and
+            // then be refused by the risk gate, blocking RUN BOT entirely.
+            const a_sampled = a.sample_size >= DEFAULT_GATE.min_samples;
+            const b_sampled = b.sample_size >= DEFAULT_GATE.min_samples;
+            if (a_sampled !== b_sampled) return a_sampled ? -1 : 1;
             if (TIER_RANK[a.tier] !== TIER_RANK[b.tier]) return TIER_RANK[a.tier] - TIER_RANK[b.tier];
             if (a.priced !== b.priced) return a.priced ? -1 : 1;
             if (b.score !== a.score) return b.score - a.score;

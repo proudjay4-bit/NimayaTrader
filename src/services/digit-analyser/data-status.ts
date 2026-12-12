@@ -73,6 +73,32 @@ export type MarketHistoryInput = {
 };
  
 const toMillis = (epoch: number): number => (epoch > 1e12 ? epoch : epoch * 1000);
+
+/**
+ * MODE 3 does not trust market names: it measures the real tick cadence and
+ * keeps only markets delivering a tick this fast. Flat indices stream one tick
+ * every two seconds, so they fall out by measurement alone.
+ */
+export const MAX_FAST_TICK_SECONDS = 1.5;
+/** Intervals needed before a delivery speed counts as measured. */
+const MIN_SPEED_INTERVALS = 10;
+
+/** Seconds between consecutive delivered ticks, measured over the last 30 intervals. */
+export const tickIntervalSeconds = (times: number[]): number | null => {
+    const clock = times
+        .map(epoch => toMillis(Number(epoch)))
+        .filter(ms => Number.isFinite(ms) && ms > 0)
+        .slice(-(MIN_SPEED_INTERVALS + 21));
+    if (clock.length < MIN_SPEED_INTERVALS + 1) return null;
+    const span = clock[clock.length - 1] - clock[0];
+    if (!(span > 0)) return null;
+    return span / 1000 / (clock.length - 1);
+};
+
+export const isFastTickMarket = (times: number[]): boolean => {
+    const interval = tickIntervalSeconds(times);
+    return interval !== null && interval <= MAX_FAST_TICK_SECONDS + 1e-9;
+};
  
 export const assessMarketHistory = (input: MarketHistoryInput): MarketDataReport => {
     const now = input.now ?? Date.now();

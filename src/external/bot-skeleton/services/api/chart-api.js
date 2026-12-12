@@ -3,27 +3,36 @@ import { generateDerivApiInstance } from './appId';
 class ChartAPI {
     api;
     chart_active_symbols = null; // Separate variable for chart-specific symbols
+    time_interval = null;
+    init_promise = null;
 
-    onsocketclose() {
+    // Stable listener reference so it can actually be removed. Previously the code
+    // used this.onsocketclose.bind(this), which creates a new function identity on
+    // every call, so listeners accumulated and each close triggered several reconnects.
+    onConnectionClose = () => {
         this.reconnectIfNotConnected();
-    }
+    };
 
     init = async (force_create_connection = false) => {
-        if (!this.api || force_create_connection) {
-            if (this.api?.connection) {
-                this.api.disconnect();
-                this.api.connection.removeEventListener('close', this.onsocketclose.bind(this));
+        if (this.init_promise) return this.init_promise;
+
+        this.init_promise = (async () => {
+            if (!this.api || force_create_connection) {
+                const previous_connection = this.api?.connection;
+                previous_connection?.removeEventListener('close', this.onConnectionClose);
+
+                // Never close the socket here: api_base owns the shared connection's
+                // lifecycle. Disconnecting whatever this.api pointed at could close a
+                // fresh CONNECTING socket and trigger a reconnect ping-pong with api_base.
+                this.api = await generateDerivApiInstance();
+                this.api?.connection.addEventListener('close', this.onConnectionClose);
             }
-            this.api = await generateDerivApiInstance();
-            this.api?.connection.addEventListener('close', this.onsocketclose.bind(this));
+            this.getTime();
+        })().finally(() => {
+            this.init_promise = null;
+        });
 
-            // Intercept the send method to filter active_symbols responses for chart
-            // this.interceptApiCalls();
-
-            // Force inject symbols after a short delay to ensure api_base is ready
-            // this.forceInjectSymbols();
-        }
-        this.getTime();
+        return this.init_promise;
     };
 
     getTime() {
@@ -35,7 +44,13 @@ class ChartAPI {
     }
 
     reconnectIfNotConnected = () => {
-        if (this.api?.connection?.readyState && this.api?.connection?.readyState > 1) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+        const ready_state = this.api?.connection?.readyState;
+        // CONNECTING (0) / OPEN (1): leave it alone; never close a socket mid-connect.
+        if (ready_state === 0 || ready_state === 1) return;
+
+        if (ready_state && ready_state > 1) {
             this.init(true);
         }
     };

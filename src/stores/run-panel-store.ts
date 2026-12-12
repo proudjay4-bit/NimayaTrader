@@ -15,7 +15,7 @@ import { generateUrlWithRedirect } from '@/utils/url-redirect-utils';
 import { Buy, ProposalOpenContract } from '@deriv/api-types';
 import { TStores } from '@deriv/stores/types';
 import { localize } from '@deriv-com/translations';
-import { TDbot } from 'Types';
+import { TDbotStore } from '@/types';
 import RootStore from './root-store';
 
 export type TContractState = {
@@ -27,7 +27,7 @@ export type TContractState = {
 
 export default class RunPanelStore {
     root_store: RootStore;
-    dbot: TDbot;
+    dbot: TDbotStore;
     core: TStores;
     disposeReactionsFn: () => void;
     timer: NodeJS.Timeout | null;
@@ -67,7 +67,6 @@ export default class RunPanelStore {
             closeMultiplierContract: action,
             showStopMultiplierContractDialog: action,
             showLoginDialog: action,
-            showRealAccountDialog: action,
             showClearStatDialog: action,
             showIncompatibleStrategyDialog: action,
             showContractUpdateErrorDialog: action,
@@ -390,16 +389,6 @@ export default class RunPanelStore {
             cancel_button_text: localize('Log in'),
             dismissable: false,
             is_closed_on_cancel: false,
-        };
-        this.is_dialog_open = true;
-    };
-
-    showRealAccountDialog = () => {
-        this.onOkButtonClick = this.onCloseDialog;
-        this.onCancelButtonClick = null;
-        this.dialog_options = {
-            title: localize("Deriv Bot isn't quite ready for real accounts"),
-            message: localize('Please switch to your demo account to run your Deriv Bot.'),
         };
         this.is_dialog_open = true;
     };

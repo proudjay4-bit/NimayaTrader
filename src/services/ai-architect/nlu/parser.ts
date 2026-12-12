@@ -1,5 +1,6 @@
 import type { AnalysisRef, CapabilityRef, ContractRef, Intent, Modification, RiskRef, StrategyIR } from '../types';
-import { extractCapabilities } from '../blocks/capability-catalog';
+import { extractCapabilities, maskEntryGateText } from '../blocks/capability-catalog';
+import { getContractRequirement } from '../blocks/contract-options';
 import {
     CONTRACT_LEXICON,
     INDICATOR_LEXICON,
@@ -59,11 +60,11 @@ function extractUnsupportedRules(text: string): string[] {
         // before scanning for the words that describe a trade gate, but only when
         // the request is actually about martingale.
         const parameters = /\bmartingale\b/i.test(text)
-            ? tradeParameters(text).replace(
+            ? tradeParameters(maskEntryGateText(text)).replace(
                   /\b(?:after\s+\d{1,2}\s*(?:consecutive\s+)?loss(?:es)?|\d{1,2}\s*(?:consecutive\s+)?loss(?:es)?\s+(?:before|then)\s+martingale)\b/gi,
                   ' '
               )
-            : tradeParameters(text);
+            : tradeParameters(maskEntryGateText(text));
         if (/\b(?:when|if|unless|until|after|before|only\s+(?:on|once)|based\s+on)\b|[<>]=?/i.test(parameters)) {
             unsupported.push('This trading condition is not supported. Use an entry digit gate or a consecutive-tick entry scanner, or configure the condition manually. An unconditional bot will not be generated.');
         }
@@ -79,6 +80,38 @@ function detectIntent(text: string): Intent {
     if (/\b(import|load|inspect|check|fix|correct)\b[^.]*\bxml\b/.test(t) || /\bxml\b[^.]*\b(import|inspect)\b/.test(t))
         return 'import_xml';
     if (/\b(?:stop|halt)\s+(?:the\s+)?(?:bot|trading|it)\b/.test(t)) return 'stop';
+    // Registering custom logic blocks: "register a block that...", "add a
+    // logic block for...". A request that also names a bot/strategy is a build.
+    if (
+        /\b(?:register|define)\b[^.]*\b(?:block|logic|condition)\b/.test(t) ||
+        (/\b(?:create|add|make|build)\b[^.]*\b(?:logic|condition|block)\b/.test(t) && !/\b(?:bot|strategy)\b/.test(t))
+    )
+        return 'define_block';
+    // Discovering the toolbox: plural blocks, or the block library/catalog.
+    if (
+        /\b(?:list|show|what|which|all|available|enumerate|view)\b[^.]*\bblocks\b/.test(t) ||
+        /\bblock\s+(?:library|catalog|catalogue|list)\b/.test(t)
+    )
+        return 'list_blocks';
+    // One block in detail, by name or type id.
+    if (
+        /\b(?:explain|describe|show|view|what\s+does|how\s+does|what\s+is|tell\s+me\s+about)\b[^.]*\bblock\b/.test(t) ||
+        /\b(?:explain|describe|show|view|tell\s+me\s+about)\b[^.]*\b(?:ai_[a-z_]+|trade_definition_[a-z_]+|[a-z]+_statement)\b/.test(t)
+    )
+        return 'explain_block';
+    // Contract knowledge: every contract family, its mechanics and inputs.
+    if (
+        /\b(?:explain|describe|how\s+(?:does|do|is)|what\s+(?:is|are|does)|tell\s+me\s+about)\b[^.]*\bcontracts?\b/.test(t) ||
+        /\bhow\s+(?:does|do)\b[^.]*\b(?:even|odd|rise|fall|higher|lower|touch|no\s*touch|match(?:es)?|differs?|over|under|ends?\s*in|ends?\s*out|stays?\s*in|goes?\s*out|asian|multiplier|accumulator)\b/.test(t) ||
+        /\bwhat\s+(?:does|do)\s+(?:the\s+)?(?:even|odd|rise|fall|higher|lower|touch|no\s*touch|match(?:es)?|differs?|over|under)\b[^.]*\b(?:need|require|work)\b/.test(t)
+    )
+        return 'explain_contract';
+    if (
+        /\b(?:list|show|what|which|all|available|enumerate|view)\b[^.]*\bcontracts?\b/.test(t) ||
+        /\bcontract\s+(?:types?|families|library|catalog|catalogue|list)\b/.test(t) ||
+        /\bwhat\s+(?:contracts?|trade\s+types?)\b/.test(t)
+    )
+        return 'list_contracts';
     // "in the same run" describes one trade cycle, not an execution request.
     if (/(?<!same\s)\b(test|run|execute|start)\b/.test(t) && /\b(bot|strategy|it|demo)\b/.test(t)) return 'test';
     if (/\b(explain|describe|what does|how does|what is|summari[sz]e)\b/.test(t)) return 'explain';
@@ -148,6 +181,208 @@ function extractContract(text: string): { ref: ContractRef; needsPrediction: boo
     }
     return undefined;
 }
+
+// Barrier as written by the user: signed tokens are offsets (+0.5 / -0.5),
+// unsigned tokens are absolute prices.
+function extractBarrierToken(text: string, keyword: RegExp): string | undefined {
+    const directed = new RegExp(`(?:${keyword.source})\\s*(?:barrier)?\\s*(?:at|of|=|:)?\\s*([+-]?\\d+(?:\\.\\d+)?)`, 'i');
+    const match = text.match(directed);
+    if (match) return match[1];
+    const generic = new RegExp(`\\bbarriers?\\s*(?:at|of|=|:)?\\s*([+-]?\\d+(?:\\.\\d+)?)`, 'i');
+    const fallback = text.match(generic);
+    return fallback ? fallback[1] : undefined;
+}
+
+function extractAnyBarrier(text: string): string | undefined {
+    return (
+        extractBarrierToken(text, /\bbarrier\b/i) ??
+        extractBarrierToken(text, /\b(?:higher|lower|touch|no[\s-]?touch|above|below|call\s*spread|put\s*spread)\b/i)
+    );
+}
+
+function extractRangeBarriers(text: string): { low?: string; high?: string } {
+    const between = text.match(/\bbetween\s*([+-]?\d+(?:\.\d+)?)\s*(?:and|to|-)\s*([+-]?\d+(?:\.\d+)?)/i);
+    if (between) return orderRange(between[1], between[2]);
+    const labelled = text.match(
+        /\blow(?:er)?\s*(?:barrier)?\s*(?:at|of|=|:)?\s*([+-]?\d+(?:\.\d+)?)[^.!?\n]{0,80}\bhigh(?:er)?\s*(?:barrier)?\s*(?:at|of|=|:)?\s*([+-]?\d+(?:\.\d+)?)/i
+    );
+    if (labelled) return orderRange(labelled[1], labelled[2]);
+    const pair = text.match(/\bbarriers?\s*([+-]?\d+(?:\.\d+)?)(?:\s*(?:and|,)\s*([+-]?\d+(?:\.\d+)?))?/i);
+    if (pair) return pair[2] ? orderRange(pair[1], pair[2]) : { low: pair[1] };
+    return {};
+}
+
+function orderRange(a: string, b: string): { low: string; high: string } {
+    return Number(a) <= Number(b) ? { low: a, high: b } : { low: b, high: a };
+}
+
+function extractMultiplierValue(text: string): number | undefined {
+    return extractNumber(text, [
+        /\bmultiplier\s*(?:value|of|to|=|:)?\s*(\d{2,5})\b/i,
+        /\bmultiplier\s*x\s*(\d{2,5})\b/i,
+    ]);
+}
+
+function extractGrowthRate(text: string): number | undefined {
+    return extractNumber(text, [
+        /\bgrowth\s*rate\s*(?:of|to|=|:)?\s*(\d+(?:\.\d+)?)\s*%?/i,
+        /\b(\d+(?:\.\d+)?)\s*%\s*(?:growth|accumulator)/i,
+    ]);
+}
+
+interface TwinSide {
+    category: string;
+    tradeType: string;
+    contractType: string;
+    param: 'none' | 'digit' | 'barrier' | 'range' | 'tick';
+    pattern: RegExp;
+}
+
+function twinSide(category: string, tradeType: string, contractType: string, param: TwinSide['param'], pattern: RegExp): TwinSide {
+    return { category, tradeType, contractType, param, pattern };
+}
+
+// Contract pairs that hedge each other. Order matters: the spreads are checked
+// before Rise/Fall so "call spread and put spread" never resolves to CALL/PUT.
+const TWIN_GROUPS: { a: TwinSide; b: TwinSide }[] = [
+    { a: twinSide('digits', 'evenodd', 'DIGITEVEN', 'none', /\beven\b/i), b: twinSide('digits', 'evenodd', 'DIGITODD', 'none', /\bodd\b/i) },
+    { a: twinSide('digits', 'overunder', 'DIGITOVER', 'digit', /\b(?:over|above)\b/i), b: twinSide('digits', 'overunder', 'DIGITUNDER', 'digit', /\b(?:under|below)\b/i) },
+    { a: twinSide('callput', 'higherlower', 'CALL', 'barrier', /\bhigher\b/i), b: twinSide('callput', 'higherlower', 'PUT', 'barrier', /\blower\b/i) },
+    { a: twinSide('touchnotouch', 'touchnotouch', 'ONETOUCH', 'barrier', /\btouch\b/i), b: twinSide('touchnotouch', 'touchnotouch', 'NOTOUCH', 'barrier', /\bno[\s-]?touch\b/i) },
+    {
+        a: twinSide('inout', 'endsinout', 'EXPIRYRANGE', 'range', /\bends?\b[^.!?\n]{0,20}\b(?:in|between)\b/i),
+        b: twinSide('inout', 'endsinout', 'EXPIRYMISS', 'range', /\bends?\b[^.!?\n]{0,20}\b(?:out|outside)\b/i),
+    },
+    {
+        a: twinSide('inout', 'staysinout', 'RANGE', 'range', /\bstays?\b[^.!?\n]{0,20}\b(?:in|between|within)\b/i),
+        b: twinSide('inout', 'staysinout', 'UPORDOWN', 'range', /\bgo(?:es)?\b[^.!?\n]{0,20}\b(?:out|outside)\b/i),
+    },
+    { a: twinSide('highlowticks', 'highlowticks', 'TICKHIGH', 'tick', /\bhigh(?:est)?\s*tick\b/i), b: twinSide('highlowticks', 'highlowticks', 'TICKLOW', 'tick', /\blow(?:est)?\s*tick\b/i) },
+    {
+        a: twinSide('runs', 'runs', 'RUNHIGH', 'none', /\b(?:only\s+ups?|run\s*high)\b/i),
+        b: twinSide('runs', 'runs', 'RUNLOW', 'none', /\b(?:only\s+downs?|run\s*low)\b/i),
+    },
+    {
+        a: twinSide('callputspread', 'callputspread', 'CALLSPREAD', 'barrier', /\bcall\s*spread\b|\bspread\s+up\b/i),
+        b: twinSide('callputspread', 'callputspread', 'PUTSPREAD', 'barrier', /\bput\s*spread\b|\bspread\s+down\b/i),
+    },
+    {
+        a: twinSide('asian', 'asians', 'ASIANU', 'none', /\basian\s+(?:up|call|rise)\b/i),
+        b: twinSide('asian', 'asians', 'ASIAND', 'none', /\basian\s+(?:down|put|fall)\b/i),
+    },
+    {
+        a: twinSide('reset', 'reset', 'RESETCALL', 'none', /\breset\s+(?:call|up)\b/i),
+        b: twinSide('reset', 'reset', 'RESETPUT', 'none', /\breset\s+(?:put|down)\b/i),
+    },
+    { a: twinSide('callput', 'callput', 'CALL', 'none', /\b(?:rise|call|buy\s+up)\b/i), b: twinSide('callput', 'callput', 'PUT', 'none', /\b(?:fall|put|buy\s+down)\b/i) },
+];
+
+const HEDGE_WORDS = /\b(?:hedge[sd]?|both|twin|pair|simultaneous(?:ly)?|at\s+the\s+same\s+time|same\s+(?:run|cycle)|together|cover(?:ing)?|opposite)\b/i;
+
+function firstMatch(re: RegExp, text: string): RegExpExecArray | null {
+    return new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`).exec(text);
+}
+
+function legParams(ref: ContractRef, text: string): void {
+    switch (ref.contractType) {
+        case 'DIGITOVER':
+            ref.prediction = extractNumber(text, [/\b(?:over|above)\s*(?:digit\s*)?([0-9])\b/i]);
+            return;
+        case 'DIGITUNDER':
+            ref.prediction = extractNumber(text, [/\b(?:under|below)\s*(?:digit\s*)?([0-9])\b/i]);
+            return;
+        case 'CALL':
+            ref.barrier = extractBarrierToken(text, /\b(?:higher|above)\b/i);
+            return;
+        case 'PUT':
+            ref.barrier = extractBarrierToken(text, /\b(?:lower|below)\b/i);
+            return;
+        case 'ONETOUCH':
+            ref.barrier = extractBarrierToken(text, /\btouch\b/i);
+            return;
+        case 'NOTOUCH':
+            ref.barrier = extractBarrierToken(text, /\bno[\s-]?touch\b/i);
+            return;
+        case 'TICKHIGH':
+            ref.prediction = extractNumber(text, [/\bhigh(?:est)?\s*tick\s*(?:number|digit|at|of|=|:)?\s*([0-9])\b/i]);
+            return;
+        case 'TICKLOW':
+            ref.prediction = extractNumber(text, [/\blow(?:est)?\s*tick\s*(?:number|digit|at|of|=|:)?\s*([0-9])\b/i]);
+            return;
+        default:
+            return;
+    }
+}
+
+function legFromSide(side: TwinSide, text: string): ContractRef {
+    const ref: ContractRef = {
+        category: side.category,
+        tradeType: side.tradeType,
+        contractType: side.contractType,
+        purchaseList: side.contractType,
+    };
+    if (side.param === 'range') {
+        const range = extractRangeBarriers(text);
+        if (range.low) ref.barrier = range.low;
+        if (range.high) ref.secondBarrier = range.high;
+    } else if (side.param !== 'none') {
+        legParams(ref, text);
+    }
+    return ref;
+}
+
+function detectHedge(text: string): { main: ContractRef; counterpart: ContractRef; missing: string[] } | undefined {
+    for (const group of TWIN_GROUPS) {
+        const ma = firstMatch(group.a.pattern, text);
+        const mb = firstMatch(group.b.pattern, text);
+        if (!ma || !mb) continue;
+        const start = Math.min(ma.index, mb.index);
+        const end = Math.max(ma.index + ma[0].length, mb.index + mb[0].length);
+        const between = text.slice(start, end);
+        if (!HEDGE_WORDS.test(text) && !/\band\b|\bplus\b|&|\+/i.test(between)) continue;
+        const first = ma.index <= mb.index ? group.a : group.b;
+        const second = first === group.a ? group.b : group.a;
+        const main = legFromSide(first, text);
+        const counterpart = legFromSide(second, text);
+        return {
+            main,
+            counterpart,
+            missing: [
+                ...contractSettingPrompts(main, 'First'),
+                ...contractSettingPrompts(counterpart, 'Second'),
+            ],
+        };
+    }
+    return undefined;
+}
+
+// Mandatory trade options a contract cannot be bought without, phrased as the
+// follow-up question the architect asks.
+export function contractSettingPrompts(ref: ContractRef, label = ''): string[] {
+    const requirement = getContractRequirement(ref.tradeType, ref.purchaseList);
+    if (!requirement) return [];
+    const prefix = label ? `${label} ` : '';
+    const prompts: string[] = [];
+    if (requirement.kind === 'digit' && ref.prediction === undefined) {
+        prompts.push(`Which digit should the ${prefix}${requirement.label} contract use? (${requirement.min}-${requirement.max})`);
+    }
+    if (requirement.kind === 'tick' && ref.prediction === undefined) {
+        prompts.push(`Which tick number (0-9) should the ${prefix}${requirement.label} contract compare?`);
+    }
+    if (requirement.kind === 'barrier' && !ref.barrier) {
+        prompts.push(`What barrier should the ${prefix}${requirement.label} contract use? Give +0.5 for an offset above spot, -0.5 below, or an absolute price such as 1234.56.`);
+    }
+    if (requirement.kind === 'range' && (!ref.barrier || !ref.secondBarrier)) {
+        prompts.push(`What low and high barriers should the ${prefix}${requirement.label} contract use? For example -20 and +20.`);
+    }
+    if (requirement.kind === 'multiplier' && ref.multiplier === undefined) {
+        prompts.push('What multiplier should the contract use? For example 100.');
+    }
+    if (requirement.kind === 'growth' && ref.growthRate === undefined) {
+        prompts.push('What accumulator growth rate (percent) should the contract use? For example 1%.');
+    }
+    return prompts;
+}
  
 // A dual purchase is described by its capability; the trade definition still
 // needs one contract, so the first leg provides it.
@@ -158,8 +393,8 @@ const DUAL_CONTRACT_TRADE_TYPES: Record<string, { category: string; tradeType: s
     DIGITDIFF: { category: 'digits', tradeType: 'matchesdiffers', needsPrediction: true },
     DIGITEVEN: { category: 'digits', tradeType: 'evenodd', needsPrediction: false },
     DIGITODD: { category: 'digits', tradeType: 'evenodd', needsPrediction: false },
-    EXPIRYRANGE: { category: 'inout', tradeType: 'endsinout', needsPrediction: true },
-    EXPIRYMISS: { category: 'inout', tradeType: 'endsinout', needsPrediction: true },
+    EXPIRYRANGE: { category: 'inout', tradeType: 'endsinout', needsPrediction: false },
+    EXPIRYMISS: { category: 'inout', tradeType: 'endsinout', needsPrediction: false },
     CALL: { category: 'callput', tradeType: 'higherlower', needsPrediction: false },
     PUT: { category: 'callput', tradeType: 'higherlower', needsPrediction: false },
     ONETOUCH: { category: 'touchnotouch', tradeType: 'touchnotouch', needsPrediction: false },
@@ -168,20 +403,33 @@ const DUAL_CONTRACT_TRADE_TYPES: Record<string, { category: string; tradeType: s
     UPORDOWN: { category: 'inout', tradeType: 'staysinout', needsPrediction: false },
     ASIANU: { category: 'asian', tradeType: 'asians', needsPrediction: false },
     ASIAND: { category: 'asian', tradeType: 'asians', needsPrediction: false },
-    TICKHIGH: { category: 'highlowticks', tradeType: 'highlowticks', needsPrediction: false },
-    TICKLOW: { category: 'highlowticks', tradeType: 'highlowticks', needsPrediction: false },
+    TICKHIGH: { category: 'highlowticks', tradeType: 'highlowticks', needsPrediction: true },
+    TICKLOW: { category: 'highlowticks', tradeType: 'highlowticks', needsPrediction: true },
+    CALLE: { category: 'callputequal', tradeType: 'callputequal', needsPrediction: false },
+    PUTE: { category: 'callputequal', tradeType: 'callputequal', needsPrediction: false },
+    RUNHIGH: { category: 'runs', tradeType: 'runs', needsPrediction: false },
+    RUNLOW: { category: 'runs', tradeType: 'runs', needsPrediction: false },
+    RESETCALL: { category: 'reset', tradeType: 'reset', needsPrediction: false },
+    RESETPUT: { category: 'reset', tradeType: 'reset', needsPrediction: false },
+    CALLSPREAD: { category: 'callputspread', tradeType: 'callputspread', needsPrediction: false },
+    PUTSPREAD: { category: 'callputspread', tradeType: 'callputspread', needsPrediction: false },
 };
  
 function dualContractRef(cap: CapabilityRef): ContractRef | undefined {
     const contractType = String(cap.params.contract_a ?? '');
     const info = DUAL_CONTRACT_TRADE_TYPES[contractType];
     if (!info) return undefined;
-    if (!info.needsPrediction) {
-        return { category: info.category, tradeType: info.tradeType, contractType, purchaseList: contractType };
+    const ref: ContractRef = { category: info.category, tradeType: info.tradeType, contractType, purchaseList: contractType };
+    if (info.needsPrediction) {
+        const prediction = Number(cap.params.digit_a);
+        if (!Number.isInteger(prediction) || prediction < 0 || prediction > 9) return undefined;
+        ref.prediction = prediction;
     }
-    const prediction = Number(cap.params.digit_a);
-    if (!Number.isInteger(prediction) || prediction < 0 || prediction > 9) return undefined;
-    return { category: info.category, tradeType: info.tradeType, contractType, purchaseList: contractType, prediction };
+    const barrier = typeof cap.params.barrier_a === 'string' ? cap.params.barrier_a.trim() : '';
+    const barrier2 = typeof cap.params.barrier2_a === 'string' ? cap.params.barrier2_a.trim() : '';
+    if (barrier) ref.barrier = barrier;
+    if (barrier2) ref.secondBarrier = barrier2;
+    return ref;
 }
  
 // A bulk block buys the strategy's own contract repeatedly, so its fields take
@@ -192,6 +440,8 @@ function applyContractToBulk(caps: CapabilityRef[], contract: ContractRef | unde
         if (cap.slug !== 'bulk_purchase') continue;
         cap.params.contract = contract.contractType;
         if (contract.prediction !== undefined) cap.params.digit = contract.prediction;
+        if (contract.barrier !== undefined) cap.params.barrier = contract.barrier;
+        if (contract.secondBarrier !== undefined) cap.params.barrier2 = contract.secondBarrier;
     }
 }
  
@@ -262,7 +512,7 @@ function extractRisk(text: string): RiskRef {
  
 function extractModifications(text: string): Modification[] {
     const mods: Modification[] = [];
-    const parameters = tradeParameters(text);
+    const parameters = tradeParameters(maskEntryGateText(text));
     const stake = extractStake(parameters);
     if (stake !== undefined && /\b(stake|amount)\b/i.test(parameters)) mods.push({ target: 'stake', value: stake });
     const mart = extractMartingale(parameters);
@@ -336,31 +586,81 @@ export function parseStrategy(text: string): StrategyIR {
  
     if (intent === 'build') {
         ir.market = resolveMarketFromText(text);
-        const parameters = tradeParameters(text);
-        const contract = extractContract(parameters);
-        if (contract) {
-            const prediction = extractPrediction(parameters, contract.needsPrediction);
-            ir.contract = { ...contract.ref, prediction };
-            if (contract.needsPrediction && prediction === undefined)
-                ir.missing.push('Which prediction digit (0-9) should the contract use?');
+        const parameters = tradeParameters(maskEntryGateText(text));
+        const hedge = detectHedge(parameters);
+        if (hedge) {
+            ir.contract = hedge.main;
+            ir.hedge = { counterpart: hedge.counterpart };
+            ir.missing.push(...hedge.missing);
         } else {
-            ir.missing.push('Which contract type should the bot trade (e.g. Under 7, Over 2, Matches, Differs, Even, Odd, Rise, Fall)?');
+            const contract = extractContract(parameters);
+            if (contract) {
+                const requirement = getContractRequirement(contract.ref.tradeType, contract.ref.purchaseList);
+                const ref: ContractRef = { ...contract.ref };
+                if (requirement?.kind === 'digit' || requirement?.kind === 'tick' || contract.needsPrediction) {
+                    const prediction = extractPrediction(parameters, true);
+                    if (prediction !== undefined) ref.prediction = prediction;
+                }
+                if (requirement?.kind === 'barrier') {
+                    const barrier = extractAnyBarrier(parameters);
+                    if (barrier) ref.barrier = barrier;
+                }
+                if (requirement?.kind === 'range') {
+                    const range = extractRangeBarriers(parameters);
+                    if (range.low) ref.barrier = range.low;
+                    if (range.high) ref.secondBarrier = range.high;
+                }
+                if (requirement?.kind === 'multiplier') {
+                    const multiplier = extractMultiplierValue(parameters);
+                    if (multiplier !== undefined) ref.multiplier = multiplier;
+                }
+                if (requirement?.kind === 'growth') {
+                    const growthRate = extractGrowthRate(parameters);
+                    if (growthRate !== undefined) ref.growthRate = growthRate;
+                }
+                ir.contract = ref;
+                ir.missing.push(...contractSettingPrompts(ref));
+            } else {
+                ir.missing.push('Which contract type should the bot trade? Even and Odd are contract types; Matches/Differs, Over/Under and Rise/Fall also work. Ask me to list every contract type.');
+            }
         }
         ir.stake = extractStake(parameters);
-        ir.martingale = (() => {
-            const f = extractMartingale(parameters);
-            if (f === undefined) return undefined;
-            const delay = extractMartingaleDelay(parameters);
-            return { factor: f, ...(delay !== undefined ? { after_losses: delay } : {}) };
-        })();
+        const contractRisk = !!ir.contract && (ir.contract.tradeType === 'multiplier' || ir.contract.tradeType === 'accumulator');
+        if (!contractRisk) {
+            ir.martingale = (() => {
+                const f = extractMartingale(parameters);
+                if (f === undefined) return undefined;
+                const delay = extractMartingaleDelay(parameters);
+                return { factor: f, ...(delay !== undefined ? { after_losses: delay } : {}) };
+            })();
+        }
         ir.duration = extractDuration(parameters);
         ir.indicators = extractIndicators(text);
         const analysis = extractAnalysis(text);
         if (analysis) ir.analysis.push(analysis);
-        ir.risk = extractRisk(text);
+        const risk = extractRisk(text);
+        if (contractRisk) {
+            // Multiplier and accumulator take profit/stop loss are contract-level
+            // exits routed through the trade options block, not session limits.
+            if (ir.contract!.tradeType === 'multiplier') {
+                if (risk.takeProfit !== undefined) ir.contract!.takeProfit = risk.takeProfit;
+                if (risk.stopLoss !== undefined) ir.contract!.stopLoss = risk.stopLoss;
+            } else if (risk.takeProfit !== undefined) {
+                ir.contract!.takeProfit = risk.takeProfit;
+            }
+            if (risk.maxRuns !== undefined) ir.risk.maxRuns = risk.maxRuns;
+        } else {
+            ir.risk = risk;
+        }
         ir.capabilities = extractCapabilities(text, { stake: ir.stake }).filter(usefulCapability);
+        if (contractRisk) {
+            ir.capabilities = ir.capabilities.filter(cap => cap.slug !== 'take_profit' && cap.slug !== 'stop_loss' && cap.slug !== 'reverse_martingale');
+        }
         const dual = ir.capabilities.find(cap => cap.slug === 'dual_purchase');
-        if (dual) ir.contract = dualContractRef(dual) ?? ir.contract;
+        if (dual && !ir.hedge) {
+            const dualContract = dualContractRef(dual);
+            if (dualContract) ir.contract = dualContract;
+        }
         applyContractToBulk(ir.capabilities, ir.contract);
     }
  

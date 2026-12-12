@@ -3,10 +3,13 @@ import type { ActivityEntry, CapabilityRef, Conversation, MarketRef, Modificatio
 import { parseStrategy } from './nlu/parser';
 import { planStrategy } from './planner/planner';
 import { ensureCapabilityBlocks } from './blocks/capabilities';
-import { getCapabilityDef, isNativeCapability, normalizeStrategyCapabilities } from './blocks/capability-catalog';
+import { getCapabilityDef, isNativeCapability, normalizeStrategyCapabilities, withDefaultRiskScaffold } from './blocks/capability-catalog';
+import { getAiBlockSpec, getAiBlockSpecs, registerPersistedAiBlocks } from './blocks/custom-block-engine';
+import { registerUserLogicBlock } from './blocks/user-blocks';
+import { CONTRACT_REGISTRY, describeContractRegistry, findContractByText, getBlockRegistry, getContractKnowledge } from './knowledge/registries';
 import { applyModification, getCurrentXml, highlightBlockByType, loadStrategyIntoWorkspace, loadXmlIntoWorkspace } from './workspace/controller';
 import { validateWorkspace } from './validation/validator';
-import { isBotRunning, startDemoExecution, stopExecution } from './execution/controller';
+import { isBotRunning, startExecution, stopExecution } from './execution/controller';
  
 export interface OrchestratorResult {
     conversation: Conversation;
@@ -45,6 +48,9 @@ function captureOwnedWorkspace() {
 function registerXmlCapabilities(xml: string) {
     const doc = new DOMParser().parseFromString(xml, 'application/xml');
     if (doc.querySelector('parsererror')) return;
+    // User-registered blocks may not be loaded yet (fresh page, another tab);
+    // restore them before Blockly is asked to deserialize the saved bot.
+    registerPersistedAiBlocks();
     const slugs = new Set(Array.from(doc.querySelectorAll('block')).map(block => block.getAttribute('type') ?? '')
         .filter(type => type.startsWith('ai_')).map(type => type.slice(3)));
     // Old saved bots may still contain ai_ blocks for capabilities that new
@@ -73,13 +79,148 @@ export async function activateConversation(conversation: Conversation): Promise<
 function describeStrategy(ir: StrategyIR): string {
     const parts: string[] = [];
     if (ir.market) parts.push(`Market: ${ir.market.display ?? ir.market.symbol}`);
-    if (ir.contract) parts.push(`Contract: ${ir.contract.purchaseList}${ir.contract.prediction !== undefined ? ` ${ir.contract.prediction}` : ''}`);
+    if (ir.contract) {
+        const known = getContractKnowledge(ir.contract.purchaseList);
+        const extras: string[] = [];
+        if (ir.contract.prediction !== undefined) extras.push(`digit/tick ${ir.contract.prediction}`);
+        if (ir.contract.barrier !== undefined) extras.push(`barrier ${ir.contract.barrier}`);
+        if (ir.contract.secondBarrier !== undefined) extras.push(`second barrier ${ir.contract.secondBarrier}`);
+        if (ir.contract.multiplier !== undefined) extras.push(`multiplier x${ir.contract.multiplier}`);
+        if (ir.contract.growthRate !== undefined) extras.push(`growth ${ir.contract.growthRate}%`);
+        if (ir.contract.takeProfit !== undefined) extras.push(`take profit ${ir.contract.takeProfit}`);
+        if (ir.contract.stopLoss !== undefined) extras.push(`stop loss ${ir.contract.stopLoss}`);
+        parts.push(`Contract: ${known?.label ?? ir.contract.purchaseList}${extras.length ? ` (${extras.join(', ')})` : ''}`);
+    }
+    if (ir.hedge) {
+        const twin = getContractKnowledge(ir.hedge.counterpart.purchaseList);
+        parts.push(`Hedge: buys ${twin?.label ?? ir.hedge.counterpart.purchaseList} alongside the main contract every cycle (dual purchase)`);
+    }
     if (ir.stake !== undefined) parts.push(`Stake: ${ir.stake}`);
     if (ir.duration) parts.push(`Duration: ${ir.duration.value} ${ir.duration.unit}`);
     if (ir.martingale) parts.push(`Martingale factor: ${ir.martingale.factor}`);
     if (ir.capabilities?.length) parts.push(`AI blocks: ${ir.capabilities.map(c => getCapabilityDef(c.slug)?.displayName ?? c.slug).join(', ')}`);
     if (ir.indicators.length || ir.analysis.length) parts.push('Standalone analysis blocks are not automatic entry conditions.');
     return parts.join(' | ') || 'No strategy details parsed.';
+}
+
+function describeBlockRegistry(): string {
+    const registry = getBlockRegistry();
+    if (!registry.length) {
+        const specs = getAiBlockSpecs().map(spec => `• ${spec.displayName} [${spec.type}] — ${spec.description}`);
+        return [
+            'Blockly is still loading, so only the AI blocks are known right now:',
+            ...specs,
+            'Open the Bot Builder workspace and ask again for the full native catalogue.',
+        ].join('\n');
+    }
+    const groups = new Map<string, string[]>();
+    for (const block of registry) {
+        const group = block.category || (block.isAi ? 'AI Blocks' : 'Other');
+        const shape = block.output ? `returns ${block.output}` : block.hasPrevious ? 'statement' : 'block';
+        groups.set(group, [...(groups.get(group) ?? []), `• ${block.displayName} [${block.type}] — ${shape}`]);
+    }
+    const sections = [...groups.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([group, items]) => `${group}\n${items.join('\n')}`);
+    return [
+        `Workspace blocks: ${registry.length} in ${groups.size} categories.`,
+        ...sections,
+        'Ask "explain the <block name>" for its inputs, fields and connection rules.',
+    ].join('\n\n');
+}
+
+function blockMatchScore(block: { type: string; displayName: string }, lower: string): number {
+    const type = block.type.toLowerCase();
+    const name = block.displayName.toLowerCase();
+    if (lower.includes(type)) return type.length + 20;
+    if (name && lower.includes(name)) return name.length + 10;
+    const tokens = lower.match(/[a-z_]{3,}/g) ?? [];
+    let score = 0;
+    for (const token of tokens) {
+        if (type === token) score += 10;
+        else if (type.startsWith(token) || type.includes(`_${token}`)) score += 3;
+        else if (name.split(/\s+/).some(word => word === token)) score += 4;
+    }
+    return score;
+}
+
+function explainBlockByText(text: string): string {
+    const registry = getBlockRegistry();
+    if (!registry.length) return 'Blockly is still loading, so I cannot inspect that block yet. Open the Bot Builder workspace and ask again.';
+    const lower = text.toLowerCase();
+    const ranked = registry
+        .map(block => ({ block, score: blockMatchScore(block, lower) }))
+        .sort((a, b) => b.score - a.score);
+    const best = ranked[0];
+    if (!best || best.score < 3) {
+        const suggestions = ranked
+            .filter(entry => entry.block.isAi)
+            .slice(0, 8)
+            .map(entry => `• ${entry.block.displayName} [${entry.block.type}]`);
+        return [
+            'I could not identify that block. Use its name or type id, for example "explain the last_digit block".',
+            suggestions.length ? `AI blocks you can ask about:\n${suggestions.join('\n')}` : '',
+        ]
+            .filter(Boolean)
+            .join('\n');
+    }
+    const block = best.block;
+    const spec = block.isAi ? getAiBlockSpec(block.type) : undefined;
+    const lines = [
+        `${block.displayName} [${block.type}]`,
+        block.category ? `Category: ${block.category}` : '',
+        block.description || spec?.description || '',
+        block.message ? `Shape: ${block.message}` : '',
+        block.output ? `Output: ${block.output}` : block.hasPrevious ? 'Statement block: connects above and below other stack blocks.' : 'No output connection.',
+        block.hasPrevious ? 'Connections: previous (top) and next (bottom) statement slots.' : '',
+        block.mutable ? 'Supports mutations: extra clauses/inputs can be added at runtime.' : '',
+    ];
+    if (block.inputs.length) {
+        lines.push(
+            `Inputs: ${block.inputs
+                .map(input => `${input.name} (${input.type}${input.check ? `, accepts ${String(input.check)}` : ''})`)
+                .join('; ')}`
+        );
+    }
+    if (block.fields.length) {
+        lines.push(
+            `Fields: ${block.fields
+                .map(field => `${field.name} (${field.type}${field.options?.length ? `: ${field.options.slice(0, 12).join(', ')}` : ''})`)
+                .join('; ')}`
+        );
+    }
+    if (spec) {
+        lines.push(`Purpose: ${spec.purpose}`, `Usage: ${spec.usage}`, `Example: ${spec.example}`);
+    }
+    return lines.filter(Boolean).join('\n');
+}
+
+function explainContractByText(text: string): string {
+    const contract = findContractByText(text);
+    if (!contract) {
+        const suggestions = CONTRACT_REGISTRY.slice(0, 10).map(entry => `• ${entry.label} [${entry.id}]`);
+        return [
+            'I could not identify that contract type. Try "explain the Even contract" or "how does Touch work".',
+            `Contract families I know:\n${suggestions.join('\n')}`,
+        ].join('\n');
+    }
+    const support = contract.buildAsTrade
+        ? 'Build support: yes — it can drive the bot\'s main trade definition and be bought as a multi-contract leg.'
+        : contract.buildAsLeg
+          ? 'Build support: available as a leg in the dual/bulk buy-together blocks; not as the main trade definition.'
+          : 'Build support: not composable in the bot builder; it is offered in dtrader with its own controls.';
+    return [
+        `${contract.label} [${contract.id}${contract.id !== contract.code ? ` · buys ${contract.code}` : ''}]`,
+        `Family: ${contract.family} (trade type ${contract.tradeType}, category ${contract.category})`,
+        `Needs: ${contract.needs === 'nothing' ? 'no extra input' : contract.needs}`,
+        `Requirement: ${contract.requirement}`,
+        `How it works: ${contract.mechanics}`,
+        `Duration: ${contract.duration}`,
+        support,
+        contract.notes ? `Note: ${contract.notes}` : '',
+    ]
+        .filter(Boolean)
+        .join('\n');
 }
  
 function mergeCapabilities(base: CapabilityRef[], patch: CapabilityRef[]): CapabilityRef[] {
@@ -92,6 +233,7 @@ function mergeStrategy(base: StrategyIR, patch: StrategyIR): StrategyIR {
         ...base, intent: 'build', raw: patch.raw,
         market: patch.market ?? base.market,
         contract: patch.contract ?? base.contract,
+        hedge: patch.hedge ?? base.hedge,
         stake: patch.stake ?? base.stake,
         duration: patch.duration ?? base.duration,
         martingale: patch.martingale ?? base.martingale,
@@ -150,7 +292,7 @@ function resolveAnswer(base: StrategyIR, text: string): string {
 export async function processUserMessage(
     conversation: Conversation,
     text: string,
-    opts?: { allowLive?: boolean; market?: MarketRef; authoritative?: boolean }
+    opts?: { market?: MarketRef; authoritative?: boolean; carry?: { stake: number; losses: number } }
 ): Promise<OrchestratorResult> {
     const activity: Pick<ActivityEntry, 'kind' | 'message'>[] = [];
     if (parseStrategy(text).intent === 'stop') {
@@ -198,6 +340,18 @@ export async function processUserMessage(
             candidate.unsupported = [...new Set([...strategy.unsupported, ...parsed.unsupported])];
             candidate.missing = parsed.missing;
         }
+        // Every built bot carries stake, martingale, take profit and stop loss;
+        // explicit values from the request already merged above.
+        if (intent === 'build') candidate = withDefaultRiskScaffold(candidate);
+        // The analyser hands over its live losing streak so a rebuilt bot
+        // resumes the recovery stake instead of resetting it.
+        if (intent === 'build' && opts?.carry) {
+            candidate = { ...candidate, carry: { stake: opts.carry.stake, losses: opts.carry.losses } };
+        } else if (candidate.carry) {
+            // Recovery state belongs to one analyser rebuild; a later chat edit
+            // must not resurrect an old session's stake and loss counter.
+            candidate = { ...candidate, carry: undefined };
+        }
         const plan = planStrategy(candidate);
         activity.push({ kind: 'parse', message: `Parsed intent: ${intent}` });
         activity.push({ kind: 'plan', message: `Plan has ${plan.actions.length} actions, ${plan.missing.length} missing.` });
@@ -229,6 +383,7 @@ export async function processUserMessage(
             activity.push({ kind: 'validate', message: 'Workspace validation passed.' });
             if (highlightBlockByType('before_purchase')) activity.push({ kind: 'workspace', message: 'Highlighted before_purchase block.' });
             agentText = [...results.map(r => `${r.created ? 'Created and registered' : 'Using'} block: ${r.spec.displayName}.`), intent === 'build' ? 'Built bot from your instructions.' : 'Modified existing bot.'].join('\n');
+            if (intent === 'build') agentText += '\nSafety scaffold seeded as editable variables: stake, martingale, take profit and stop loss.';
             if (candidate.indicators.length || candidate.analysis.length) agentText += '\nAnalysis blocks are standalone; they do not control purchases unless connected to an entry condition.';
         } else if (intent === 'import_xml') {
             originalXml = getCurrentXml();
@@ -242,6 +397,25 @@ export async function processUserMessage(
             validation = validateWorkspace(); workspaceOwner = conversation.id; ownedXml = xml;
             activity.push({ kind: 'xml', message: 'Imported and validated XML into this conversation.' });
             agentText = 'Imported XML. Previous strategy assumptions were cleared; simple field edits remain available.';
+        } else if (intent === 'list_blocks') {
+            agentText = describeBlockRegistry();
+            activity.push({ kind: 'registry', message: `Listed ${getBlockRegistry().length} workspace blocks.` });
+        } else if (intent === 'explain_block') {
+            agentText = explainBlockByText(text);
+            activity.push({ kind: 'registry', message: 'Explained a workspace block.' });
+        } else if (intent === 'define_block') {
+            const defined = registerUserLogicBlock(text);
+            agentText = defined.message;
+            activity.push({
+                kind: defined.ok ? 'block_create' : 'error',
+                message: defined.ok ? `Registered logic block ${defined.spec?.displayName} (${defined.spec?.type}).` : defined.message,
+            });
+        } else if (intent === 'list_contracts') {
+            agentText = describeContractRegistry();
+            activity.push({ kind: 'registry', message: `Listed ${CONTRACT_REGISTRY.length} contract types.` });
+        } else if (intent === 'explain_contract') {
+            agentText = explainContractByText(text);
+            activity.push({ kind: 'registry', message: 'Explained a contract type.' });
         } else {
             if (!xml) throw new Error('This chat has no bot yet. Build or import a bot first.');
             if (intent === 'modify') {
@@ -258,7 +432,7 @@ export async function processUserMessage(
                 validation = checked; xml = getCurrentXml(); ownedXml = xml; loadedXml = xml;
                 agentText = 'Modified and validated this chat\'s bot.';
             } else if (intent === 'test') {
-                const result = await startDemoExecution({ allowLive: opts?.allowLive, risk: strategy?.risk });
+                const result = await startExecution({ risk: strategy?.risk });
                 agentText = result.message;
                 activity.push({ kind: result.ok ? 'execute' : 'error', message: result.message });
             } else if (intent === 'export_xml') {

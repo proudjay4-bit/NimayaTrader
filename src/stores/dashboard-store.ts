@@ -67,6 +67,9 @@ export interface IDashboardStore {
     toggleAIPanel: () => void;
     setAIFloatingOpen: (open: boolean) => void;
     toggleAIFloating: () => void;
+    is_digit_distribution_open: boolean;
+    setDigitDistributionOpen: (open: boolean) => void;
+    toggleDigitDistribution: () => void;
     setPreviewOnPopup: (is_preview_on_popup: boolean) => void;
 }
 
@@ -133,6 +136,9 @@ export default class DashboardStore implements IDashboardStore {
             toggleAIPanel: action.bound,
             setAIFloatingOpen: action.bound,
             toggleAIFloating: action.bound,
+            is_digit_distribution_open: observable,
+            setDigitDistributionOpen: action.bound,
+            toggleDigitDistribution: action.bound,
             bot_builder_symbol: observable,
         });
         this.root_store = root_store;
@@ -220,6 +226,7 @@ export default class DashboardStore implements IDashboardStore {
     is_trading_view_modal_visible = false;
     is_ai_panel_open = false;
     is_ai_floating_open = false;
+    is_digit_distribution_open = false;
     faq_title = '';
 
     setAIPanelOpen = (open: boolean) => {
@@ -236,6 +243,14 @@ export default class DashboardStore implements IDashboardStore {
 
     toggleAIFloating = () => {
         this.is_ai_floating_open = !this.is_ai_floating_open;
+    };
+
+    setDigitDistributionOpen = (open: boolean) => {
+        this.is_digit_distribution_open = open;
+    };
+
+    toggleDigitDistribution = () => {
+        this.is_digit_distribution_open = !this.is_digit_distribution_open;
     };
 
     setFaqTitle = (faq_title: string) => {

@@ -1,4 +1,4 @@
-/* ROOT DIGIT AI — analyser workspace.
+/* NIMAYA AI — analyser workspace.
    Scoped under .da so the floating panel can be dropped anywhere without leaks. */
 .da {
     display: flex;
@@ -22,10 +22,31 @@
         color: #fff;
         cursor: grab;
         user-select: none;
+        touch-action: none;
         flex-shrink: 0;
 
         &:active {
             cursor: grabbing;
+        }
+    }
+
+    &-account {
+        flex-shrink: 0;
+        padding: 7px 14px;
+        text-align: center;
+        font-size: 1.15rem;
+        font-weight: 800;
+        letter-spacing: 0.06em;
+        border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+
+        &--demo {
+            background: #fff4d6;
+            color: #7a5b00;
+        }
+
+        &--real {
+            background: #ffe3e3;
+            color: #a41414;
         }
     }
 
@@ -773,6 +794,126 @@
         }
     }
 
+    // ---- Engine decision --------------------------------------------------
+    &-decision {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border-normal, #e6e9e9);
+        background: var(--general-section-1, #f4f5f6);
+
+        &--trade {
+            border-color: rgba(75, 191, 107, 0.45);
+            background: rgba(75, 191, 107, 0.08);
+        }
+
+        &--no-trade {
+            border-color: rgba(255, 196, 71, 0.5);
+            background: rgba(255, 196, 71, 0.08);
+        }
+
+        &__badge {
+            flex-shrink: 0;
+            font-size: 0.95rem;
+            font-weight: 800;
+            letter-spacing: 0.06em;
+            padding: 2px 8px;
+            border-radius: 999px;
+            border: 1px solid currentColor;
+            white-space: nowrap;
+        }
+
+        &--trade &__badge {
+            color: #1f7a3c;
+        }
+
+        &--no-trade &__badge {
+            color: #9a6a00;
+        }
+
+        &__body {
+            display: flex;
+            flex-direction: column;
+            gap: 1px;
+            min-width: 0;
+
+            strong {
+                font-size: 1.15rem;
+                color: var(--text-prominent, #111);
+                word-break: break-word;
+            }
+
+            small {
+                font-size: 1rem;
+                color: var(--text-less-prominent, #6a7178);
+            }
+        }
+    }
+
+    &-decision-card {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--border-normal, #e6e9e9);
+        background: var(--general-section-1, #f7f8f9);
+
+        &--trade {
+            border-color: rgba(75, 191, 107, 0.5);
+        }
+
+        &--no-trade {
+            border-color: rgba(255, 196, 71, 0.55);
+        }
+
+        &__top {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+
+            strong {
+                font-size: 1.2rem;
+                color: var(--text-prominent, #111);
+                word-break: break-word;
+            }
+        }
+
+        &__checks {
+            margin: 0;
+            padding: 0;
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+
+            li {
+                display: flex;
+                align-items: flex-start;
+                gap: 6px;
+                font-size: 1.05rem;
+                color: var(--text-general, #333);
+
+                &[data-ok='fail'] {
+                    color: var(--status-warning, #b8860b);
+                }
+            }
+
+            strong {
+                color: var(--text-prominent, #111);
+            }
+        }
+
+        &__mark {
+            flex-shrink: 0;
+            width: 14px;
+            text-align: center;
+            font-weight: 700;
+        }
+    }
+
     // ---- Trade result -----------------------------------------------------
     &-trade {
         display: flex;
@@ -1169,6 +1310,125 @@
         flex: 1 1 auto;
         min-height: 0;
         overflow: hidden;
+    }
+
+    // ---- Reset confidence ---------------------------------------------------
+    &-confidence {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px 10px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--border-normal, #e6e9e9);
+        background: var(--general-section-1, #f4f5f6);
+
+        &__value {
+            font-size: 2.4rem;
+            font-weight: 800;
+            line-height: 1;
+            color: var(--text-prominent, #111);
+        }
+
+        &__unit {
+            font-size: 1.1rem;
+            color: var(--text-less-prominent, #6e6e6e);
+            align-self: flex-end;
+            padding-bottom: 3px;
+        }
+
+        &__bar {
+            position: relative;
+            flex: 1 1 120px;
+            min-width: 90px;
+            height: 8px;
+            border-radius: 999px;
+            overflow: hidden;
+            background: rgba(0, 0, 0, 0.08);
+        }
+
+        &__fill {
+            display: block;
+            height: 100%;
+            border-radius: 999px;
+            background: currentColor;
+            transition: width 0.35s ease;
+        }
+
+        &__badge {
+            font-size: 0.95rem;
+            font-weight: 800;
+            letter-spacing: 0.06em;
+            padding: 2px 8px;
+            border-radius: 999px;
+            border: 1px solid currentColor;
+        }
+
+        &--execute {
+            color: #1f7a3c;
+            border-color: rgba(75, 191, 107, 0.45);
+            background: rgba(75, 191, 107, 0.08);
+        }
+
+        &--wait {
+            color: #9a6a00;
+            border-color: rgba(255, 196, 71, 0.5);
+            background: rgba(255, 196, 71, 0.08);
+        }
+
+        &--reject {
+            color: #a33030;
+            border-color: rgba(236, 63, 63, 0.4);
+            background: rgba(236, 63, 63, 0.06);
+        }
+    }
+
+    // ---- Reset weighted checks ----------------------------------------------
+    &-check-list {
+        > li {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 6px 0 6px 14px;
+
+            &::before {
+                top: 0.8em;
+            }
+
+            span:first-child {
+                display: flex;
+                flex-direction: column;
+                gap: 1px;
+                min-width: 0;
+            }
+
+            strong {
+                font-size: 1.1rem;
+                color: var(--text-prominent, #111);
+            }
+
+            small {
+                font-size: 1rem;
+                color: var(--text-less-prominent, #6e6e6e);
+            }
+
+            > span:last-child {
+                flex-shrink: 0;
+                font-variant-numeric: tabular-nums;
+                color: var(--text-general, #333);
+            }
+
+            &[data-ok='yes']::before {
+                background: #4bbf6b;
+                opacity: 1;
+            }
+
+            &[data-ok='no']::before {
+                background: #ec3f3f;
+                opacity: 0.9;
+            }
+        }
     }
 }
 

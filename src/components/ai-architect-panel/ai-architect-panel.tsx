@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { observer } from 'mobx-react-lite';
+import { useFloatingPanelDrag } from '@/components/floating-panel/use-floating-panel-drag';
 import { useStore } from '@/hooks/useStore';
 import {
     createConversation,
     getConversation,
-    getConversations,
     getConversationPersistenceWarning,
+    getConversations,
 } from '@/services/ai-architect/conversations/manager';
 import { activateConversation, processUserMessage, setConversationTitle } from '@/services/ai-architect/orchestrator';
 import type { ChatMessage } from '@/services/ai-architect/types';
@@ -51,6 +52,7 @@ const AiArchitectPanel = observer(() => {
     const [pending, setPending] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const end_ref = useRef<HTMLDivElement>(null);
+    const drag = useFloatingPanelDrag('ai-architect-panel', is_open);
 
     const refresh = () => setConversations(getConversations());
 
@@ -134,7 +136,13 @@ const AiArchitectPanel = observer(() => {
 
     return (
         <aside id='ai-architect-panel' className='ai-architect' role='dialog' aria-label={localize('AI Architect')}>
-            <header className='ai-architect__header'>
+            <header
+                className='ai-architect__header'
+                onPointerDown={drag.onPointerDown}
+                onPointerMove={drag.onPointerMove}
+                onPointerUp={drag.onPointerUp}
+                onPointerCancel={drag.onPointerCancel}
+            >
                 <div className='ai-architect__brand'>
                     <span className='ai-architect__logo' aria-hidden='true'>
                         AI

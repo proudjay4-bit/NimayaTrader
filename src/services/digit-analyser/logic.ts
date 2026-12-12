@@ -6,6 +6,7 @@ import { CONTRACT_LABELS, type DigitContract } from './types';
 import {
     barrierTargets,
     hasTargets,
+    isGroupFamily,
     suggestedDurationFromStability,
     type FamilyScope,
     type MarketEvaluation,
@@ -17,6 +18,10 @@ import {
  
 /** Digits that individually must stay below the 10.2% fair share. */
 export const LOGIC_SHARE_FLOOR = 0.102;
+/** Largest allowed gap between the two most appearing digits: 0.3 percentage points. */
+export const TOP_TWO_MAX_GAP = 0.003;
+/** MODE 3 requires a visible gap: the top two digits must differ by at least 0.1 points. */
+export const TOP_TWO_MIN_GAP = 0.001;
 /** Tighter floor the entry tick must clear on its own. */
 export const LOGIC_ENTRY_FLOOR = 0.104;
 /** Extra layer used only to make sure cold digits are not heating up. */
@@ -52,12 +57,27 @@ const range = (from: number, to: number): number[] => {
     return digits;
 };
  
-export type LogicMode = 'multilayer' | 'appearance';
-export type MatchMode = 'all_digits' | 'appearance';
+/** `differs_pairs` is MODE 3's two independent Differs lanes. */
+export type LogicMode = 'multilayer' | 'appearance' | 'differs_pairs';
+/**
+ * `top_two` is the gap rule behind the AI logic method; `matches_gap` is MODE 3,
+ * the same rule with a 0.10–0.30 point range, forced on and revalidated at entry.
+ */
+export type MatchMode = 'all_digits' | 'appearance' | 'top_two' | 'matches_gap';
  
 export type LogicSettings = {
     DIGITDIFF: LogicMode;
     DIGITMATCH: MatchMode;
+    /** MODE 4 replaces the pinned Over rule with the Over 2 strategy lanes. */
+    over2: boolean;
+    /** MODE 3 runs the Matches gap strategy; at least one MODE 3 strategy stays on. */
+    matches_on: boolean;
+    /** MODE 3 runs the Differs pair strategy; at least one MODE 3 strategy stays on. */
+    differs_on: boolean;
+    /** MODE 4 runs strategy 1 (statistical entry); at least one lane stays on. */
+    over2_mode_one: boolean;
+    /** MODE 4 runs strategy 2 (sequence confirmation); at least one lane stays on. */
+    over2_mode_two: boolean;
     /** Digits the user restricted the Matches / Differs analysis to; empty means every digit. */
     digits: { DIGITMATCH: number[]; DIGITDIFF: number[] };
 };
@@ -65,6 +85,11 @@ export type LogicSettings = {
 export const DEFAULT_LOGIC: LogicSettings = {
     DIGITDIFF: 'multilayer',
     DIGITMATCH: 'all_digits',
+    over2: false,
+    matches_on: true,
+    differs_on: true,
+    over2_mode_one: true,
+    over2_mode_two: true,
     digits: { DIGITMATCH: [], DIGITDIFF: [] },
 };
  
@@ -109,7 +134,16 @@ export type LogicEntry = {
  
 export type LogicCandidateEvidence = {
     engine: 'logic';
-    mode: 'over_under' | 'multilayer' | 'appearance' | 'all_digits';
+    mode:
+        | 'over_under'
+        | 'multilayer'
+        | 'appearance'
+        | 'all_digits'
+        | 'top_two'
+        | 'matches_gap'
+        | 'differs_pairs'
+        | 'over2'
+        | 'parity';
     /** True when every clause of the rule holds on this market right now. */
     validated: boolean;
     /** How close the market's own 0–9 percentages are to every clause (0–1). */
@@ -128,6 +162,10 @@ export type LogicCandidateEvidence = {
     appearance: AppearanceStats[];
     layers?: LayerPrediction[];
     decision?: { digit: number; votes: number; margin: number; agreement: number };
+    /** MODE 3 Differs lane state this candidate was built from. */
+    differs_lane?: DiffersLaneState;
+    /** MODE 4 Over 2 lane state this candidate was built from. */
+    over2_lane?: Over2LaneState;
 };
  
 export type OverUnderSpec = {
@@ -534,7 +572,7 @@ const logicRegime = (momentum_ok: boolean, warm_ratio: number): RegimeLabel =>
 const makeCandidate = (
     sample: ScanSample,
     contract: DigitContract,
-    target: number,
+    target: number | null,
     probability: number,
     reliability: number,
     stability: number,
@@ -555,7 +593,7 @@ const makeCandidate = (
         market_name: sample.name || sample.symbol,
         contract,
         target,
-        label: `${CONTRACT_LABELS[contract]} ${target}`,
+        label: target === null ? CONTRACT_LABELS[contract] : `${CONTRACT_LABELS[contract]} ${target}`,
         probability,
         probability_low: interval.low,
         probability_high: interval.high,
@@ -835,11 +873,563 @@ const diffCandidates = (
     ];
 };
  
+/**
+ * Matches rule: the most and second most appearing digits must sit within a
+ * narrow gap over the last 1000 ticks. `top_two` allows any gap up to 0.3
+ * points; `matches_gap` (MODE 3) requires the gap to stay inside the
+ * inclusive 0.10–0.30 point range. The second most appearing digit becomes the
+ * match target; the most appearing digit is the entry gate the bot waits for
+ * before buying a single-tick contract.
+ */
+const topTwoMatchCandidates = (
+    sample: ScanSample,
+    settings: LogicSettings,
+    appearance: AppearanceStats[]
+): ScanCandidate[] => {
+    const range_rule = settings.DIGITMATCH === 'matches_gap';
+    const window = Math.min(sample.digits.length, ENSEMBLE_HISTORY_LIMIT);
+    if (window < 30) return [];
+    const shares = digitShares(sample.digits, window);
+    const allowed =
+        settings.digits.DIGITMATCH.length > 0
+            ? settings.digits.DIGITMATCH.filter(digit => digit >= 0 && digit <= 9)
+            : DIGITS;
+    const ranked = shares
+        .filter(row => allowed.includes(row.digit))
+        .sort((a, b) => b.share - a.share || a.digit - b.digit);
+    if (ranked.length < 3) return [];
+    const most = ranked[0];
+    const second = ranked[1];
+    const third = ranked[2];
+    // Ties mean the digits are still fighting for first and second place, so
+    // the rule waits until there is exactly one most appearing and one second
+    // most appearing digit.
+    const stable = most.count > second.count && second.count > third.count;
+    const gap = most.share - second.share;
+    // Shares are counts/window, so allow float dust on the exact limits.
+    const validated =
+        stable &&
+        gap <= TOP_TWO_MAX_GAP + 1e-9 &&
+        (!range_rule || gap >= TOP_TWO_MIN_GAP - 1e-9);
+    const closeness = validated
+        ? range_rule
+            ? clamp01(1 - Math.abs(gap - (TOP_TWO_MIN_GAP + TOP_TWO_MAX_GAP) / 2) / TOP_TWO_MAX_GAP)
+            : clamp01(1 - gap / (TOP_TWO_MAX_GAP * 2))
+        : 0;
+    const tie = !stable
+        ? most.count === second.count
+            ? `Digits ${most.digit} and ${second.digit} are tied at ${(most.share * 100).toFixed(2)}%`
+            : `Digits ${second.digit} and ${third.digit} are tied at ${(second.share * 100).toFixed(2)}%`
+        : null;
+    const below = range_rule && stable && gap < TOP_TWO_MIN_GAP - 1e-9;
+    const above = stable && gap > TOP_TWO_MAX_GAP + 1e-9;
+    const threshold_text = range_rule ? 'the 0.10–0.30-point range' : 'the 0.30-point limit';
+    const sample_last = sample.digits[sample.digits.length - 1] ?? null;
+    const evidence: LogicCandidateEvidence = {
+        engine: 'logic',
+        mode: range_rule ? 'matches_gap' : 'top_two',
+        validated,
+        closeness,
+        window,
+        threshold: TOP_TWO_MAX_GAP,
+        checks: [
+            `Digit percentages in ${sample.symbol} over the last ${window} ticks: ${describeDigitPercentages(shares)}.`,
+            `Most appearing ${most.digit} (${(most.share * 100).toFixed(2)}%) and second most appearing ${second.digit} (${(
+                second.share * 100
+            ).toFixed(2)}%): the gap is ${(gap * 100).toFixed(2)} points against ${threshold_text}.`,
+            ...(tie
+                ? [`${tie}, so the rule waits for the market to settle on a unique most and second most appearing digit.`]
+                : []),
+            validated
+                ? `The gap holds, so the bot targets digit ${second.digit} and waits for digit ${most.digit} before buying.`
+                : tie
+                  ? `No trade until the tie breaks; the market is not stable enough for this rule yet.`
+                  : below
+                    ? 'The gap is below 0.10 points, so the top two digits are too close for this rule.'
+                    : above
+                      ? 'The gap is above 0.30 points, so this rule does not hold on this market yet.'
+                      : `The gap is outside ${threshold_text}, so this rule does not hold on ${sample.symbol} yet.`,
+        ],
+        notes: range_rule
+            ? [
+                  'MODE 3 scans every open digit market and measures real tick delivery; markets slower than 1.5 seconds per tick are excluded.',
+                  'The rule reads the digits’ own percentages; the payout quote is not part of the entry decision.',
+                  `The bot re-checks digit ${most.digit} before every purchase and revalidates the gap on every live tick.`,
+              ]
+            : [
+                  'The top-two Matches rule runs on 1-second markets and buys one tick by default.',
+                  'The rule reads the digits’ own percentages; the payout quote is not part of the entry decision.',
+                  `The bot scans the moving cursor once per segment and enters when the last digit is ${most.digit}.`,
+              ],
+        least_digit: leastDigit(shares),
+        most_digits: [most.digit, second.digit],
+        entry: {
+            armed: validated,
+            gate_digit: most.digit,
+            previous_digit: sample.digits.length >= 2 ? sample.digits[sample.digits.length - 2] : null,
+            last_digit: sample_last,
+            previous_share: null,
+            floor: LOGIC_SHARE_FLOOR,
+            touch: [],
+        },
+        exit_rule: range_rule
+            ? `Stop trading ${sample.symbol} when the gap leaves the 0.10–0.30 point range, the top positions tie, or another digit becomes the most appearing.`
+            : `Stop trading ${sample.symbol} when the gap between the top two digits widens past 0.30 points, the top positions tie, or another digit becomes the most appearing.`,
+        appearance,
+    };
+    const reliability = clamp01(0.5 + 0.3 * closeness);
+    const stability = clamp01(0.5 + 0.2 * closeness);
+    const candidate = makeCandidate(
+        sample,
+        'DIGITMATCH',
+        second.digit,
+        clamp01(second.share),
+        reliability,
+        stability,
+        most.digit,
+        window,
+        evidence,
+        most.digit,
+        validated ? 'stable' : 'changing'
+    );
+    // The rule reads a next-tick edge, so the contract expires after one tick.
+    return [{ ...candidate, suggested_duration: 1 }];
+};
+
+/** MODE 3 Differs lanes: fixed pairs, activation ranges, duration and runs. */
+export type DiffersLaneId = 'S1' | 'S2';
+
+export type DiffersLaneSpec = {
+    id: DiffersLaneId;
+    pair: [number, number];
+    /** The lane activates only while the most appearing digit is one of these. */
+    active_when: number[];
+};
+
+export const DIFFERS_LANES: DiffersLaneSpec[] = [
+    { id: 'S1', pair: [3, 4], active_when: [0, 1, 2] },
+    { id: 'S2', pair: [5, 6], active_when: [7, 8, 9] },
+];
+
+/** Both lanes buy a two-tick contract and run two trades per segment. */
+export const DIFFERS_DURATION = 2;
+export const DIFFERS_RUNS = 2;
+
+export type DiffersLaneState = {
+    id: DiffersLaneId;
+    pair: [number, number];
+    active_when: number[];
+    active: boolean;
+    /** True when both digits of the pair share the same count; the lane skips. */
+    tie: boolean;
+    most: number;
+    most_share: number;
+    /** Appearing percentages of the pair, in pair order. */
+    pair_shares: [number, number];
+    /** Lower appearing digit of the pair; null on a tie. */
+    target: number | null;
+    target_share: number | null;
+    other_share: number | null;
+    last_digit: number | null;
+    /** True when the lane holds and the live last digit is the target. */
+    entry_ready: boolean;
+};
+
+const differsLaneState = (digits: number[], lane: DiffersLaneSpec): DiffersLaneState => {
+    const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
+    const shares = digitShares(digits, window);
+    const most = shares.slice().sort((a, b) => b.share - a.share || a.digit - b.digit)[0];
+    const [first, second] = lane.pair;
+    const first_share = shares[first]?.share ?? 0;
+    const second_share = shares[second]?.share ?? 0;
+    const tie = first_share === second_share;
+    const target = tie ? null : first_share < second_share ? first : second;
+    const last_digit = digits.length ? digits[digits.length - 1] : null;
+    const active = window >= 30 && lane.active_when.includes(most.digit);
+    return {
+        id: lane.id,
+        pair: lane.pair,
+        active_when: lane.active_when,
+        active,
+        tie,
+        most: most.digit,
+        most_share: most.share,
+        pair_shares: [first_share, second_share],
+        target,
+        target_share: target === null ? null : Math.min(first_share, second_share),
+        other_share: target === null ? null : Math.max(first_share, second_share),
+        last_digit,
+        entry_ready: active && target !== null && last_digit === target,
+    };
+};
+
+/** Live state of both Differs lanes, re-derived from a market's own ticks. */
+export const differsLaneStates = (digits: number[]): DiffersLaneState[] =>
+    DIFFERS_LANES.map(lane => differsLaneState(digits, lane));
+
+/**
+ * MODE 3 Differs: two independent lanes, each activating only while a fixed
+ * most appearing digit range holds. The target is always the lower appearing
+ * digit of the lane's pair; a tie skips the lane. Both lanes are emitted on
+ * every market so the panel can report each strategy's own state.
+ */
+const differsPairCandidates = (sample: ScanSample, appearance: AppearanceStats[]): ScanCandidate[] => {
+    const digits = sample.digits;
+    if (digits.length < 30) return [];
+    const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
+    const shares = digitShares(digits, window);
+    return DIFFERS_LANES.map(lane => {
+        const state = differsLaneState(digits, lane);
+        const range = state.active_when.join(', ');
+        const pair_text = `${lane.pair[0]} ${(shares[lane.pair[0]].share * 100).toFixed(
+            2
+        )}% and ${lane.pair[1]} ${(shares[lane.pair[1]].share * 100).toFixed(2)}%`;
+        const validated = state.active && !state.tie && state.target !== null;
+        const probability = state.target === null ? 1 - LOGIC_SHARE_FLOOR : 1 - (state.target_share ?? LOGIC_SHARE_FLOOR);
+        const spread =
+            state.target_share === null || state.other_share === null ? 0 : state.other_share - state.target_share;
+        const closeness = validated ? 1 : state.active && !state.tie ? clamp01(spread / 0.02) : 0;
+        const evidence: LogicCandidateEvidence = {
+            engine: 'logic',
+            mode: 'differs_pairs',
+            validated,
+            closeness,
+            window,
+            threshold: LOGIC_SHARE_FLOOR,
+            checks: [
+                `Digit percentages in ${sample.symbol} over the last ${window} ticks: ${describeDigitPercentages(shares)}.`,
+                `Most appearing digit ${state.most} (${(state.most_share * 100).toFixed(2)}%) — strategy ${lane.id} activates only when it is ${range}: ${
+                    state.active ? 'ACTIVE' : 'inactive'
+                }.`,
+                state.tie
+                    ? `Digits ${pair_text} are tied, so strategy ${lane.id} skips this tick.`
+                    : `Digits ${pair_text} — ${state.target} appears less, so it is the Differs target.`,
+                validated
+                    ? `The bot buys DIGITDIFF ${state.target} for ${DIFFERS_DURATION} ticks when the last digit is ${state.target}, and revalidates the lane immediately before each purchase.`
+                    : state.tie
+                      ? 'No trade until the pair separates; a tie has no Differs target.'
+                      : `No trade: strategy ${lane.id} is inactive while digit ${state.most} is the most appearing digit.`,
+            ],
+            notes: [
+                `Strategy ${lane.id}: pair ${lane.pair[0]}/${lane.pair[1]}, active when the most appearing digit is ${range}, target is the lower appearance percentage of the pair, and a tie is skipped.`,
+                `Both strategies read each market's own rolling ${window}-tick buffer; they never share data between markets.`,
+            ],
+            least_digit: leastDigit(shares),
+            most_digits: [state.most, state.target ?? lane.pair[0]],
+            entry: {
+                armed: state.entry_ready,
+                gate_digit: state.target ?? state.most,
+                previous_digit: digits.length >= 2 ? digits[digits.length - 2] : null,
+                last_digit: state.last_digit,
+                previous_share: null,
+                floor: LOGIC_SHARE_FLOOR,
+                touch: [],
+            },
+            exit_rule: `Stop trading ${sample.symbol} for strategy ${lane.id} when the most appearing digit leaves ${range} or the other digit of ${lane.pair[0]}/${lane.pair[1]} becomes less frequent than ${state.target}.`,
+            appearance,
+            differs_lane: state,
+        };
+        const candidate = makeCandidate(
+            sample,
+            'DIGITDIFF',
+            state.target,
+            clamp01(probability),
+            clamp01(0.5 + 0.4 * closeness),
+            clamp01(0.5 + 0.2 * closeness),
+            state.most,
+            window,
+            evidence,
+            state.target ?? state.most,
+            validated ? 'stable' : 'changing'
+        );
+        return { ...candidate, suggested_duration: DIFFERS_DURATION, suggested_runs: DIFFERS_RUNS };
+    });
+};
+
+/** MODE 4 Over 2 lanes: mode one (statistical) and mode two (sequence). */
+export type Over2LaneId = 'M1' | 'M2';
+
+/** MODE 4 runs exactly one Over 2 mode, or both together. */
+export type Over2Selection = 'one' | 'two' | 'both';
+
+export const over2SelectionOf = (settings: Pick<LogicSettings, 'over2_mode_one' | 'over2_mode_two'>): Over2Selection => {
+    if (settings.over2_mode_one && settings.over2_mode_two) return 'both';
+    return settings.over2_mode_two ? 'two' : 'one';
+};
+
+export const over2SelectionFlags = (selection: Over2Selection): { one: boolean; two: boolean } => ({
+    one: selection !== 'two',
+    two: selection !== 'one',
+});
+
+export type Over2LaneSpec = {
+    id: Over2LaneId;
+    label: string;
+    /** Mode two additionally requires an even most appearing digit. */
+    even_most: boolean;
+};
+
+export const OVER2_LANES: Over2LaneSpec[] = [
+    { id: 'M1', label: 'Mode one', even_most: false },
+    { id: 'M2', label: 'Mode two', even_most: true },
+];
+
+/** At least two of these digits must sit strictly below the floor. */
+export const OVER2_COLD_DIGITS = [0, 1, 2] as const;
+/** Every cold digit must appear on fewer than 10% of the last 1000 ticks. */
+export const OVER2_COLD_FLOOR = 0.1;
+/** Mode two's upper category: digits 0–4. */
+export const OVER2_UPPER_MAX = 4;
+/** Mode two needs this many consecutive upper-category ticks first. */
+export const OVER2_UPPER_RUN = 3;
+/** Mode one reads this many trailing ticks to find the two cold touches. */
+export const OVER2_TOUCH_WINDOW = 5;
+/** Both lanes buy a one-tick Over 2 contract. */
+export const OVER2_DURATION = 1;
+/** Mode one runs one trade per segment, mode two runs three. */
+export const OVER2_RUNS: Record<Over2LaneId, number> = { M1: 1, M2: 3 };
+
+export type Over2Sequence = {
+    /** Trailing run of upper-category digits (0–4), counted from the last tick. */
+    upper_run: number;
+    /** Lower-category run (5–9) just before it. */
+    lower_run: number;
+    /** Upper-category run before that lower run. */
+    return_from: number;
+    phase: 'idle' | 'building' | 'lower confirmed' | 'returned';
+    /** True only on the first upper tick that returns after 3 upper → ≥1 lower. */
+    entry_ready: boolean;
+};
+
+export type Over2LaneState = {
+    id: Over2LaneId;
+    label: string;
+    active: boolean;
+    most: number;
+    second: number;
+    most_share: number;
+    second_share: number;
+    /** Shares of digits 0, 1, 2 in digit order. */
+    low_shares: [number, number, number];
+    /** Digits 0, 1, 2 whose share is strictly below 10%. */
+    cold_digits: number[];
+    window: number;
+    last_digit: number | null;
+    recent_digits: number[];
+    /** Mode one: distinct cold digits touched inside the trailing window. */
+    touched_cold: number[];
+    touch_ready: boolean;
+    /** Mode two sequence state. */
+    sequence: Over2Sequence;
+    entry_ready: boolean;
+};
+
+const over2Sequence = (digits: number[]): Over2Sequence => {
+    let index = digits.length - 1;
+    let upper_run = 0;
+    while (index >= 0 && digits[index] <= OVER2_UPPER_MAX) {
+        upper_run += 1;
+        index -= 1;
+    }
+    let lower_run = 0;
+    while (index >= 0 && digits[index] > OVER2_UPPER_MAX) {
+        lower_run += 1;
+        index -= 1;
+    }
+    let return_from = 0;
+    while (index >= 0 && digits[index] <= OVER2_UPPER_MAX) {
+        return_from += 1;
+        index -= 1;
+    }
+    // The signal fires on the first upper tick after the lower confirmation;
+    // a longer trailing upper run means the return was already consumed.
+    const entry_ready = upper_run === 1 && lower_run >= 1 && return_from >= OVER2_UPPER_RUN;
+    const phase: Over2Sequence['phase'] =
+        upper_run === 0
+            ? return_from >= OVER2_UPPER_RUN && lower_run >= 1
+                ? 'lower confirmed'
+                : return_from > 0 || lower_run > 0
+                  ? 'building'
+                  : 'idle'
+            : entry_ready
+              ? 'returned'
+              : 'building';
+    return { upper_run, lower_run, return_from, phase, entry_ready };
+};
+
+const over2LaneState = (digits: number[], lane: Over2LaneSpec): Over2LaneState => {
+    const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
+    const shares = digitShares(digits, window);
+    const [most, second] = shares.slice().sort((a, b) => b.share - a.share || a.digit - b.digit);
+    const low_shares: [number, number, number] = [shares[0].share, shares[1].share, shares[2].share];
+    const cold_digits = OVER2_COLD_DIGITS.filter(digit => shares[digit].share < OVER2_COLD_FLOOR);
+    const recent = digits.slice(-OVER2_TOUCH_WINDOW);
+    const touched_cold = [...new Set(recent.filter(digit => digit <= 2))].sort((a, b) => a - b);
+    const sequence = over2Sequence(digits);
+    const active =
+        window >= 30 &&
+        cold_digits.length >= 2 &&
+        most.digit > 2 &&
+        second.digit > 2 &&
+        (!lane.even_most || most.digit % 2 === 0);
+    return {
+        id: lane.id,
+        label: lane.label,
+        active,
+        most: most.digit,
+        second: second.digit,
+        most_share: most.share,
+        second_share: second.share,
+        low_shares,
+        cold_digits,
+        window,
+        last_digit: digits.length ? digits[digits.length - 1] : null,
+        recent_digits: recent,
+        touched_cold,
+        touch_ready: touched_cold.length >= 2,
+        sequence,
+        entry_ready: active && (lane.even_most ? sequence.entry_ready : touched_cold.length >= 2),
+    };
+};
+
+/** Live state of both Over 2 lanes, re-derived from a market's own ticks. */
+export const over2LaneStates = (digits: number[]): Over2LaneState[] =>
+    OVER2_LANES.map(lane => over2LaneState(digits, lane));
+
+/**
+ * MODE 4: two independent Over 2 strategies. Both need at least two of the
+ * digits 0, 1, 2 below 10% of the last 1000 ticks. Mode one enters when the
+ * moving window touches two distinct cold digits; mode two waits for three
+ * consecutive upper ticks (0–4), one lower tick (5–9) and the first return to
+ * the upper category. Each lane is emitted on every market so the panel can
+ * report its own state; both buy a one-tick Over 2 contract.
+ */
+const over2Candidates = (
+    sample: ScanSample,
+    appearance: AppearanceStats[],
+    settings: LogicSettings
+): ScanCandidate[] => {
+    const digits = sample.digits;
+    if (digits.length < 30) return [];
+    const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
+    const shares = digitShares(digits, window);
+    const selected = OVER2_LANES.filter(lane =>
+        lane.id === 'M1' ? settings.over2_mode_one : settings.over2_mode_two
+    );
+    // At least one lane is enforced by the settings; guard the degenerate case.
+    const lanes = selected.length ? selected : OVER2_LANES;
+    const cold_text = (state: Over2LaneState): string =>
+        state.cold_digits.length
+            ? state.cold_digits
+                  .map(digit => `${digit} ${(shares[digit].share * 100).toFixed(2)}%`)
+                  .join(', ')
+            : 'none';
+    return lanes.map(lane => {
+        const state = over2LaneState(digits, lane);
+        const winning_share = 1 - (shares[0].share + shares[1].share + shares[2].share);
+        const met = [
+            state.cold_digits.length >= 2,
+            state.most > 2,
+            state.second > 2,
+            !lane.even_most || state.most % 2 === 0,
+        ].filter(Boolean).length;
+        const closeness = state.active ? 1 : clamp01(met / 4);
+        const stats_text = `Most appearing ${state.most} (${(state.most_share * 100).toFixed(
+            2
+        )}%) and second most appearing ${state.second} (${(state.second_share * 100).toFixed(2)}%).`;
+        const floor_text = `Digits 0, 1, 2 below 10%: ${cold_text(state)} — ${state.cold_digits.length} of 3${
+            state.cold_digits.length >= 2 ? '' : ' (at least 2 required)'
+        }.`;
+        const activation = lane.even_most
+            ? `Mode two is active only when at least two of 0, 1, 2 are below 10%, the most appearing digit is even and the second most appearing digit is 3–9: ${
+                  state.active ? 'ACTIVE' : 'inactive'
+              }.`
+            : `Mode one is active only when at least two of 0, 1, 2 are below 10% and both the most and second most appearing digits are 3–9: ${
+                  state.active ? 'ACTIVE' : 'inactive'
+              }.`;
+        const sequence = state.sequence;
+        const sequence_text = `Upper category (0–4) run ${sequence.upper_run}, lower category (5–9) run ${sequence.lower_run}, earlier upper run ${sequence.return_from} — ${sequence.phase}${
+            sequence.entry_ready ? ': first return detected' : ''
+        }.`;
+        const entry_text = lane.even_most
+            ? `The bot buys Over 2 only on the first upper tick after at least three consecutive 0–4 ticks, then at least one 5–9 tick, then the return to 0–4. ${
+                  state.active
+                      ? state.entry_ready
+                          ? 'The entry sequence fires now; the statistics and sequence are revalidated immediately before purchase.'
+                          : 'Waiting for the sequence to complete.'
+                      : 'No trade while the statistics are inactive.'
+              }`
+            : `The bot buys Over 2 only when the moving last-digit window touches at least two distinct digits among 0, 1, 2. ${
+                  state.active
+                      ? state.touch_ready
+                          ? `Cold touches detected (${state.touched_cold.join(', ')}); the statistics and touch are revalidated immediately before purchase.`
+                          : 'Waiting for two distinct cold touches.'
+                      : 'No trade while the statistics are inactive.'
+              }`;
+        const evidence: LogicCandidateEvidence = {
+            engine: 'logic',
+            mode: 'over2',
+            validated: state.active,
+            closeness,
+            window,
+            threshold: OVER2_COLD_FLOOR,
+            checks: [
+                `Digit percentages in ${sample.symbol} over the last ${window} ticks: ${describeDigitPercentages(shares)}.`,
+                floor_text,
+                stats_text,
+                activation,
+                lane.even_most ? sequence_text : `Cold touches in the last ${OVER2_TOUCH_WINDOW} ticks: ${
+                    state.touched_cold.length ? state.touched_cold.join(', ') : 'none'
+                }.`,
+                entry_text,
+            ],
+            notes: [
+                lane.even_most
+                    ? 'Mode two (sequence): two of 0, 1, 2 below 10%, most appearing digit even, second most appearing in 3–9; entry requires 3+ consecutive 0–4 ticks, then 1+ 5–9 tick, then the first return to 0–4.'
+                    : 'Mode one (statistical): two of 0, 1, 2 below 10%, most and second most appearing digits in 3–9; entry fires when the moving window touches two distinct cold digits.',
+                'Both strategies buy OVER 2 for one tick and read each market’s own rolling 1000 ticks; they never share data between markets.',
+                'The bot revalidates the statistics and the exact entry trigger immediately before every purchase and never overlaps trades.',
+            ],
+            least_digit: leastDigit(shares),
+            most_digits: [state.most, state.second],
+            entry: {
+                armed: state.entry_ready,
+                gate_digit: state.last_digit ?? state.most,
+                previous_digit: digits.length >= 2 ? digits[digits.length - 2] : null,
+                last_digit: state.last_digit,
+                previous_share: null,
+                floor: OVER2_COLD_FLOOR,
+                touch: state.touched_cold,
+            },
+            exit_rule: `Stop trading ${sample.symbol} for Over 2 ${lane.label.toLowerCase()} when fewer than two of digits 0, 1, 2 stay below 10% or the lane’s most-digit condition stops holding.`,
+            appearance,
+            over2_lane: state,
+        };
+        const candidate = makeCandidate(
+            sample,
+            'DIGITOVER',
+            2,
+            clamp01(winning_share),
+            clamp01(0.5 + 0.4 * closeness),
+            clamp01(0.5 + 0.2 * closeness),
+            state.most,
+            window,
+            evidence,
+            state.last_digit ?? state.most,
+            state.active ? 'stable' : 'changing'
+        );
+        return { ...candidate, suggested_duration: OVER2_DURATION, suggested_runs: OVER2_RUNS[lane.id] };
+    });
+};
+
 const matchCandidates = (
     sample: ScanSample,
     settings: LogicSettings,
     appearance: AppearanceStats[]
 ): ScanCandidate[] => {
+    if (settings.DIGITMATCH === 'top_two' || settings.DIGITMATCH === 'matches_gap') {
+        return topTwoMatchCandidates(sample, settings, appearance);
+    }
     const digits = sample.digits;
     if (!digits.length) return [];
     const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
@@ -952,6 +1542,111 @@ export type LogicMarketResult = {
 };
  
 /**
+ * Even/Odd rule. The group share over the full window picks the side; the last
+ * LOGIC_MOMENTUM_WINDOW ticks and four equal sub-windows must agree before the
+ * rule validates, so a group whose old majority is already fading never
+ * produces a validated signal. Both sides always yield a candidate (the weaker
+ * one as an evidence-only tier) so a pinned scan is never left empty.
+ */
+const parityCandidates = (sample: ScanSample, appearance: AppearanceStats[]): ScanCandidate[] => {
+    if (sample.digits.length < 40) return [];
+    const digits = sample.digits;
+    const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
+    const sample_window = digits.slice(-window);
+    const even_count = sample_window.filter(digit => digit % 2 === 0).length;
+    const p_even = (even_count + 10) / (window + 20);
+    const recent_digits = digits.slice(-LOGIC_MOMENTUM_WINDOW);
+    const recent_even = recent_digits.filter(digit => digit % 2 === 0).length;
+    const recent_even_share = recent_digits.length ? recent_even / recent_digits.length : 0.5;
+    const chunk_size = Math.floor(window / 4);
+    const chunks: boolean[] = [];
+    if (chunk_size >= 10) {
+        for (let index = 0; index < 4; index++) {
+            const chunk = sample_window.slice(index * chunk_size, (index + 1) * chunk_size);
+            chunks.push(chunk.filter(digit => digit % 2 === 0).length >= chunk.length / 2);
+        }
+    }
+    const shares = digitShares(digits, window);
+    const hottest = appearance.reduce((best, row) => (row.share > best.share ? row : best), appearance[0]);
+    const coldest = appearance.reduce((best, row) => (row.share < best.share ? row : best), appearance[0]);
+    const sides: { contract: 'DIGITEVEN' | 'DIGITODD'; probability: number; recent: number; agreement: number }[] = [
+        {
+            contract: 'DIGITEVEN',
+            probability: p_even,
+            recent: recent_even_share,
+            agreement: chunks.length ? chunks.filter(Boolean).length / chunks.length : 0.5,
+        },
+        {
+            contract: 'DIGITODD',
+            probability: 1 - p_even,
+            recent: 1 - recent_even_share,
+            agreement: chunks.length ? chunks.filter(item => !item).length / chunks.length : 0.5,
+        },
+    ];
+    const last_digit = digits[digits.length - 1];
+    return sides.map(side => {
+        const group = side.contract === 'DIGITEVEN' ? 'even' : 'odd';
+        const margin = side.probability - 0.5;
+        const validated = side.probability >= 0.52 && side.agreement >= 0.75 && side.recent >= 0.5;
+        const closeness = clamp01(margin / 0.05);
+        const reliability = clamp01(0.5 + margin * 3 + side.agreement * 0.2);
+        const stability = clamp01(0.5 + margin * 4 + side.agreement * 0.25);
+        const evidence: LogicCandidateEvidence = {
+            engine: 'logic',
+            mode: 'parity',
+            validated,
+            closeness,
+            window,
+            threshold: 0.52,
+            checks: [
+                `Digit percentages in ${sample.symbol} over the last ${window} ticks: ${describeDigitPercentages(shares)}.`,
+                `${group} group share: ${(side.probability * 100).toFixed(2)}% (fair share 50%).`,
+                `Last ${LOGIC_MOMENTUM_WINDOW} ticks: ${group} share ${(side.recent * 100).toFixed(2)}%; ${Math.round(
+                    side.agreement * 4
+                )} of 4 sub-windows agree.`,
+                ...(validated
+                    ? [`The ${group} group holds a majority that is stable across the window.`]
+                    : [
+                          `Rule not fully met: needs ≥52% share, 3 of 4 sub-windows and the recent ${LOGIC_MOMENTUM_WINDOW} ticks on the same side.`,
+                      ]),
+            ],
+            notes: [
+                `The hottest digit is ${hottest.digit} (${(hottest.share * 100).toFixed(2)}%) and the coldest is ${
+                    coldest.digit
+                } (${(coldest.share * 100).toFixed(2)}%).`,
+                `Parity is a group contract, so no individual digit gates the entry.`,
+            ],
+            least_digit: coldest.digit,
+            most_digits: mostDigits(shares),
+            entry: {
+                armed: true,
+                gate_digit: last_digit,
+                previous_digit: digits.length >= 2 ? digits[digits.length - 2] : null,
+                last_digit,
+                previous_share: null,
+                floor: 0.5,
+                touch: [],
+            },
+            exit_rule: `Stop trading ${sample.symbol} when the ${group} group falls below half of the last ${LOGIC_MOMENTUM_WINDOW} ticks.`,
+            appearance,
+        };
+        return makeCandidate(
+            sample,
+            side.contract,
+            null,
+            clamp01(side.probability),
+            reliability,
+            stability,
+            hottest.digit,
+            window,
+            evidence,
+            last_digit,
+            validated ? 'stable' : 'changing'
+        );
+    });
+};
+
+/**
  * One market, one logic pass. Each contract receives only the candidates its
  * rule actually supports; failed Over/Under rules return no candidate and a
  * plain-language reason instead of a weaker signal.
@@ -969,6 +1664,8 @@ export const evaluateLogicMarket = (
         DIGITDIFF: [],
         DIGITOVER: [],
         DIGITUNDER: [],
+        DIGITEVEN: [],
+        DIGITODD: [],
     };
     const failures: string[] = [];
     if (!sample.digits.length) {
@@ -979,11 +1676,18 @@ export const evaluateLogicMarket = (
     }
     const appearance = appearanceStats(sample.digits, ENSEMBLE_HISTORY_LIMIT);
     const scoped: ScanFamily[] =
-        family === 'ALL' ? ['DIGITMATCH', 'DIGITDIFF', 'DIGITOVER', 'DIGITUNDER'] : [family];
+        family === 'ALL'
+            ? ['DIGITMATCH', 'DIGITDIFF', 'DIGITOVER', 'DIGITUNDER', 'DIGITEVEN', 'DIGITODD']
+            : [family];
     const families = hasTargets(targets)
         ? scoped.filter(contract => targets?.[contract] !== undefined)
         : scoped;
     for (const contract of families) {
+        if (contract === 'DIGITOVER' && settings.over2) {
+            // MODE 4 replaces the pinned Over rule with the selected Over 2 lanes.
+            by_family.DIGITOVER.push(...over2Candidates(sample, appearance, settings));
+            continue;
+        }
         if (contract === 'DIGITOVER' || contract === 'DIGITUNDER') {
             const pin = targets?.[contract];
             const barriers = typeof pin === 'number' ? [pin] : barrierTargets(contract);
@@ -1002,8 +1706,16 @@ export const evaluateLogicMarket = (
                 const candidate = overUnderCandidate(sample, contract, target, verdict, appearance);
                 if (candidate) by_family[contract].push(candidate);
             }
+        } else if (isGroupFamily(contract)) {
+            by_family[contract].push(
+                ...parityCandidates(sample, appearance).filter(candidate => candidate.contract === contract)
+            );
         } else if (contract === 'DIGITDIFF') {
-            by_family.DIGITDIFF.push(...diffCandidates(sample, settings, appearance));
+            by_family.DIGITDIFF.push(
+                ...(settings.DIGITDIFF === 'differs_pairs'
+                    ? differsPairCandidates(sample, appearance)
+                    : diffCandidates(sample, settings, appearance))
+            );
         } else {
             by_family.DIGITMATCH.push(...matchCandidates(sample, settings, appearance));
         }
@@ -1017,7 +1729,7 @@ export const evaluateLogicMarket = (
                 const validated = Number(Boolean(b.logic?.validated)) - Number(Boolean(a.logic?.validated));
                 if (validated !== 0) return validated;
                 if (b.score !== a.score) return b.score - a.score;
-                return a.target - b.target;
+                return (a.target ?? -1) - (b.target ?? -1);
             });
     });
     const candidates = [
@@ -1025,6 +1737,8 @@ export const evaluateLogicMarket = (
         ...by_family.DIGITDIFF,
         ...by_family.DIGITOVER,
         ...by_family.DIGITUNDER,
+        ...by_family.DIGITEVEN,
+        ...by_family.DIGITODD,
     ];
     return { evaluation: { candidates, by_family, ensemble, reversion: analyseReversion(sample.digits) }, failures };
 };
@@ -1049,6 +1763,8 @@ export const fuseWithRuleEvidence = (ai: MarketEvaluation, rule: MarketEvaluatio
         DIGITDIFF: [],
         DIGITOVER: [],
         DIGITUNDER: [],
+        DIGITEVEN: [],
+        DIGITODD: [],
     };
     const seen = new Set<string>();
     for (const family of families) {
@@ -1082,7 +1798,122 @@ export const fuseWithRuleEvidence = (ai: MarketEvaluation, rule: MarketEvaluatio
     return { candidates, by_family, ensemble: ai.ensemble, reversion: ai.reversion };
 };
 
-export type LogicExit = { exit: boolean; reason: string | null; least: number; most: number }; 
+export type LogicExit = { exit: boolean; reason: string | null; least: number; most: number };
+
+/** Rules decided by the digits' own percentages rather than the payout quote. */
+export const isDigitStatsRule = (mode: LogicCandidateEvidence['mode'] | null | undefined): boolean =>
+    mode === 'top_two' || mode === 'matches_gap' || mode === 'differs_pairs' || mode === 'over2';
+
+export type MatchesEntryCheck = { ok: boolean; reason: string | null };
+
+/**
+ * MODE 3 revalidates the exact matches condition against the live buffer
+ * before a purchase: a unique most and second most appearing digit, the same
+ * entry and target digits as the locked signal, and the gap still inside the
+ * inclusive 0.10–0.30 point range.
+ */
+export const matchesEntryCheck = (
+    digits: number[],
+    entry_digit: number | null,
+    target: number | null
+): MatchesEntryCheck => {
+    if (entry_digit === null || target === null) return { ok: false, reason: 'the locked signal has no entry or target digit.' };
+    const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
+    if (window < 30) return { ok: false, reason: 'the live tick buffer is too short to revalidate the rule.' };
+    const ranked = digitShares(digits, window).slice().sort((a, b) => b.share - a.share || a.digit - b.digit);
+    if (ranked.length < 3) return { ok: false, reason: 'the digit percentages are incomplete.' };
+    const [most, second, third] = ranked;
+    if (!(most.count > second.count && second.count > third.count)) {
+        return {
+            ok: false,
+            reason: `the top digits are tied at ${(second.share * 100).toFixed(2)}%, so the most and second most appearing digits are not settled.`,
+        };
+    }
+    if (most.digit !== entry_digit) {
+        return {
+            ok: false,
+            reason: `the most appearing digit moved from ${entry_digit} to ${most.digit}.`,
+        };
+    }
+    if (second.digit !== target) {
+        return {
+            ok: false,
+            reason: `the second most appearing digit moved from ${target} to ${second.digit}.`,
+        };
+    }
+    const gap = most.share - second.share;
+    if (gap < TOP_TWO_MIN_GAP - 1e-9) {
+        return { ok: false, reason: `the gap between the top two digits fell below 0.10 points (${(gap * 100).toFixed(2)}).` };
+    }
+    if (gap > TOP_TWO_MAX_GAP + 1e-9) {
+        return { ok: false, reason: `the gap between the top two digits widened past 0.30 points (${(gap * 100).toFixed(2)}).` };
+    }
+    return { ok: true, reason: null };
+};
+
+export type DiffersEntryCheck = { ok: boolean; reason: string | null };
+
+/**
+ * Revalidates a MODE 3 Differs lane against the live buffer: the most
+ * appearing digit must still sit inside the lane's activation range and the
+ * target must still be the strictly lower appearing digit of the pair. The
+ * last-digit entry trigger is enforced by the bot's own gate, so it is not
+ * part of this check.
+ */
+export const differsEntryCheck = (digits: number[], target: number | null): DiffersEntryCheck => {
+    if (target === null) return { ok: false, reason: 'the locked signal has no Differs target digit.' };
+    if (digits.length < 30) return { ok: false, reason: 'the live tick buffer is too short to revalidate the lane.' };
+    const lane = DIFFERS_LANES.find(spec => spec.pair.includes(target));
+    if (!lane) return { ok: false, reason: `digit ${target} is not part of either Differs lane pair.` };
+    const state = differsLaneState(digits, lane);
+    if (!state.active) {
+        return {
+            ok: false,
+            reason: `strategy ${lane.id} is inactive: the most appearing digit is ${state.most}, outside ${lane.active_when.join(', ')}.`,
+        };
+    }
+    if (state.tie) {
+        return {
+            ok: false,
+            reason: `digits ${lane.pair[0]} and ${lane.pair[1]} are tied, so there is no lower Differs target.`,
+        };
+    }
+    if (state.target !== target) {
+        return {
+            ok: false,
+            reason: `the lower digit of ${lane.pair[0]}/${lane.pair[1]} moved from ${target} to ${state.target}.`,
+        };
+    }
+    return { ok: true, reason: null };
+};
+
+export type Over2EntryCheck = { ok: boolean; reason: string | null };
+
+/**
+ * Revalidates a MODE 4 Over 2 lane's statistics against the live buffer: at
+ * least two of digits 0, 1, 2 below 10% and the lane's most-digit condition.
+ * The entry trigger itself is instantaneous and is enforced by the bot's own
+ * gate, so it is not part of this check.
+ */
+export const over2EntryCheck = (digits: number[], lane_id: Over2LaneId | null | undefined): Over2EntryCheck => {
+    const lane = OVER2_LANES.find(spec => spec.id === lane_id);
+    if (!lane) return { ok: false, reason: 'the locked signal has no Over 2 strategy.' };
+    if (digits.length < 30) return { ok: false, reason: 'the live tick buffer is too short to revalidate the Over 2 rule.' };
+    const state = over2LaneState(digits, lane);
+    if (state.active) return { ok: true, reason: null };
+    const floor = state.cold_digits.length
+        ? state.cold_digits.map(digit => `${digit} ${(state.low_shares[digit] * 100).toFixed(2)}%`).join(', ')
+        : 'none';
+    return {
+        ok: false,
+        reason: `Over 2 ${lane.label.toLowerCase()} is inactive: ${state.cold_digits.length} of digits 0, 1, 2 are below 10% (${floor}), most appearing ${state.most} (${(
+            state.most_share * 100
+        ).toFixed(2)}%), second ${state.second} (${(state.second_share * 100).toFixed(2)}%)${
+            lane.even_most && state.most % 2 === 1 ? '; the most appearing digit is odd' : ''
+        }.`,
+    };
+};
+
 /**
  * Session exit check. The market is dropped the moment its coldest digit joins
  * the winning side, becomes the most appearing digit, or the 200-tick layer
@@ -1091,11 +1922,38 @@ export type LogicExit = { exit: boolean; reason: string | null; least: number; m
 export const logicExit = (
     digits: number[],
     contract: DigitContract,
-    target: number
+    target: number | null,
+    options: {
+        matches_gap?: boolean;
+        differs_pair?: boolean;
+        over2_mode?: Over2LaneId | null;
+        entry_digit?: number | null;
+    } = {}
 ): LogicExit => {
     const shares = digitShares(digits, ENSEMBLE_HISTORY_LIMIT);
     const least = leastDigit(shares);
     const most = mostDigits(shares, 1)[0];
+    if (options.over2_mode && contract === 'DIGITOVER') {
+        // MODE 4 owns the whole condition: the statistics behind Over 2.
+        const check = over2EntryCheck(digits, options.over2_mode);
+        if (!check.ok) return { exit: true, reason: check.reason, least, most };
+        return { exit: false, reason: null, least, most };
+    }
+    if (contract === 'DIGITEVEN' || contract === 'DIGITODD') {
+        const recent = digits.slice(-LOGIC_MOMENTUM_WINDOW);
+        if (!recent.length) return { exit: false, reason: null, least, most };
+        const even_share = recent.filter(digit => digit % 2 === 0).length / recent.length;
+        const winning_share = contract === 'DIGITEVEN' ? even_share : 1 - even_share;
+        if (winning_share < 0.5) {
+            return {
+                exit: true,
+                reason: `the ${contract === 'DIGITEVEN' ? 'even' : 'odd'} group fell below half of the last ${LOGIC_MOMENTUM_WINDOW} ticks.`,
+                least,
+                most,
+            };
+        }
+        return { exit: false, reason: null, least, most };
+    }
     if (contract === 'DIGITOVER' || contract === 'DIGITUNDER') {
         const spec = overUnderSpec(contract, target);
         const verdict = checkOverUnder(digits, contract, target);
@@ -1127,6 +1985,16 @@ export const logicExit = (
         }
         return { exit: false, reason: null, least, most };
     }
+    if (options.matches_gap && contract === 'DIGITMATCH') {
+        // MODE 3 owns the whole condition: entry digit, target digit and gap.
+        const check = matchesEntryCheck(digits, options.entry_digit ?? null, target);
+        if (!check.ok) return { exit: true, reason: check.reason, least, most };
+    }
+    if (options.differs_pair && contract === 'DIGITDIFF') {
+        // MODE 3 Differs lanes own their condition: activation range and target.
+        const check = differsEntryCheck(digits, target);
+        if (!check.ok) return { exit: true, reason: check.reason, least, most };
+    }
     const winning = winningDigits(contract, target);
     if (least === most && winning.includes(least)) {
         return {
@@ -1149,8 +2017,25 @@ export const sanitizeLogicSettings = (value: unknown): LogicSettings => {
               ) as number[]
             : [];
     return {
-        DIGITDIFF: raw.DIGITDIFF === 'appearance' ? 'appearance' : 'multilayer',
-        DIGITMATCH: raw.DIGITMATCH === 'appearance' ? 'appearance' : 'all_digits',
+        DIGITDIFF:
+            raw.DIGITDIFF === 'appearance'
+                ? 'appearance'
+                : raw.DIGITDIFF === 'differs_pairs'
+                  ? 'differs_pairs'
+                  : 'multilayer',
+        DIGITMATCH:
+            raw.DIGITMATCH === 'appearance'
+                ? 'appearance'
+                : raw.DIGITMATCH === 'top_two'
+                  ? 'top_two'
+                  : raw.DIGITMATCH === 'matches_gap'
+                    ? 'matches_gap'
+                    : 'all_digits',
+        over2: raw.over2 === true,
+        matches_on: raw.matches_on !== false,
+        differs_on: raw.differs_on !== false,
+        over2_mode_one: raw.over2_mode_one !== false,
+        over2_mode_two: raw.over2_mode_two !== false,
         digits: { DIGITMATCH: clean(digits.DIGITMATCH), DIGITDIFF: clean(digits.DIGITDIFF) },
     };
 };

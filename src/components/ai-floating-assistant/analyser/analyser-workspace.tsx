@@ -1,23 +1,57 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useState } from 'react';
 import clsx from 'clsx';
-import AiAnalysisChat from '../../ai-analysis-chat/ai-analysis-chat';
+import { useFloatingPanelDrag } from '@/components/floating-panel/use-floating-panel-drag';
+import type { ScanStatus } from '@/services/digit-analyser/data-status';
+import type { Decision } from '@/services/digit-analyser/decision';
+import { REGIME_LABELS } from '@/services/digit-analyser/ensemble';
 import {
-    scanAnalyser,
-    SCAN_STAGES,
-    SIGNAL_TTL_MS,
-    signalDirection,
-    marketInScope,
+    DIFFERS_DURATION,
+    DIFFERS_LANES,
+    DIFFERS_RUNS,
+    differsLaneStates,
+    LOGIC_SHARE_FLOOR,
+    isDigitStatsRule,
+    type LogicCandidateEvidence,
+    type Over2Selection,
+    OVER2_COLD_FLOOR,
+    OVER2_DURATION,
+    OVER2_LANES,
+    OVER2_RUNS,
+    OVER2_TOUCH_WINDOW,
+    OVER2_UPPER_MAX,
+    OVER2_UPPER_RUN,
+    over2LaneStates,
+    over2SelectionOf,
+    overUnderSpec,
+} from '@/services/digit-analyser/logic';
+import { effectiveDuration } from '@/services/digit-analyser/risk';
+import {
+    resetAnalyser,
+    RESET_SCAN_STAGES,
+    type ResetMarketScope,
+    type ResetState,
+} from '@/services/digit-analyser/reset-controller';
+import {
+    RESET_DURATION_TICKS,
+    RESET_EXECUTE_CONFIDENCE,
+    RESET_WAIT_CONFIDENCE,
+    resetContractLabel,
+    type ResetContractType,
+    type ResetEvaluation,
+} from '@/services/digit-analyser/reset-strategy';
+import { isGroupFamily, type ScanCandidate, type ScanFamily } from '@/services/digit-analyser/scan';
+import {
     type AnalysisMethod,
+    isOneSecondSymbol,
+    marketInScope,
     type MarketScope,
+    SCAN_STAGES,
+    scanAnalyser,
     type ScanState,
     type SessionPhase,
+    SIGNAL_TTL_MS,
+    signalDirection,
 } from '@/services/digit-analyser/scan-controller';
-import type { ScanStatus } from '@/services/digit-analyser/data-status';
-import { REGIME_LABELS } from '@/services/digit-analyser/ensemble';
-import type { ScanCandidate, ScanFamily } from '@/services/digit-analyser/scan';
-import { effectiveDuration } from '@/services/digit-analyser/risk';
-import { LOGIC_SHARE_FLOOR, overUnderSpec, type LogicCandidateEvidence } from '@/services/digit-analyser/logic';
-import { useScanAnalyser } from './use-scan-analyser';
 import {
     LabelPairedGearSmRegularIcon,
     LabelPairedMessageLinesSmRegularIcon,
@@ -25,6 +59,9 @@ import {
     LabelPairedXmarkSmRegularIcon,
 } from '@deriv/quill-icons/LabelPaired';
 import { localize } from '@deriv-com/translations';
+import AiAnalysisChat from '../../ai-analysis-chat/ai-analysis-chat';
+import { useResetAnalyser } from './use-reset-analyser';
+import { useScanAnalyser } from './use-scan-analyser';
 import './analysis-flow.scss';
  
 const STRATEGIES: { value: ScanFamily; label: string }[] = [
@@ -32,9 +69,18 @@ const STRATEGIES: { value: ScanFamily; label: string }[] = [
     { value: 'DIGITDIFF', label: 'DIFFERS' },
     { value: 'DIGITOVER', label: 'OVER' },
     { value: 'DIGITUNDER', label: 'UNDER' },
+    { value: 'DIGITEVEN', label: 'EVEN' },
+    { value: 'DIGITODD', label: 'ODD' },
 ];
  
-const FAMILY_ORDER: ScanFamily[] = ['DIGITMATCH', 'DIGITDIFF', 'DIGITOVER', 'DIGITUNDER'];
+const FAMILY_ORDER: ScanFamily[] = [
+    'DIGITMATCH',
+    'DIGITDIFF',
+    'DIGITOVER',
+    'DIGITUNDER',
+    'DIGITEVEN',
+    'DIGITODD',
+];
  
 const familyLabel = (contract: ScanFamily): string =>
     STRATEGIES.find(item => item.value === contract)?.label ?? contract;
@@ -50,62 +96,6 @@ const signed = (value: number | null | undefined): string => {
     return `${value >= 0 ? '+' : ''}${value.toFixed(2)}`;
 };
  
-type DragState = {
-    dragging: boolean;
-    onPointerDown: (event: ReactPointerEvent<HTMLElement>) => void;
-    onPointerMove: (event: ReactPointerEvent<HTMLElement>) => void;
-    onPointerUp: (event: ReactPointerEvent<HTMLElement>) => void;
-};
- 
-/** Repositions the shared floating panel; pointer capture keeps the drag stable. */
-const usePanelDrag = (): DragState => {
-    const [dragging, setDragging] = useState(false);
-    const offset = useRef({ x: 0, y: 0 });
- 
-    const onPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
-        const target = event.target as HTMLElement;
-        if (target.closest('button, input, select, a')) return;
-        const panel = document.getElementById('ai-floating-panel');
-        if (!panel) return;
-        const rect = panel.getBoundingClientRect();
-        offset.current = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-        panel.style.left = `${rect.left}px`;
-        panel.style.top = `${rect.top}px`;
-        panel.style.right = 'auto';
-        panel.style.bottom = 'auto';
-        try {
-            event.currentTarget.setPointerCapture?.(event.pointerId);
-        } catch {
-            // The pointer may already be released; the drag itself still works.
-        }
-        setDragging(true);
-    };
- 
-    const onPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
-        if (!dragging) return;
-        const panel = document.getElementById('ai-floating-panel');
-        if (!panel) return;
-        const rect = panel.getBoundingClientRect();
-        const max_left = Math.max(8, window.innerWidth - rect.width - 8);
-        const max_top = Math.max(8, window.innerHeight - rect.height - 8);
-        const left = Math.min(max_left, Math.max(8, event.clientX - offset.current.x));
-        const top = Math.min(max_top, Math.max(8, event.clientY - offset.current.y));
-        panel.style.left = `${left}px`;
-        panel.style.top = `${top}px`;
-    };
- 
-    const onPointerUp = (event: ReactPointerEvent<HTMLElement>) => {
-        try {
-            event.currentTarget.releasePointerCapture?.(event.pointerId);
-        } catch {
-            // Nothing was captured (synthetic or already lost pointer).
-        }
-        setDragging(false);
-    };
- 
-    return { dragging, onPointerDown, onPointerMove, onPointerUp };
-};
- 
 const MARKET_SCOPE_OPTIONS: { value: MarketScope; label: string }[] = [
     { value: 'flat', label: 'Flat indices only (R_10–R_100)' },
     { value: 'ones', label: '1-second indices only (1HZ*)' },
@@ -116,9 +106,36 @@ const MARKET_SCOPE_OPTIONS: { value: MarketScope; label: string }[] = [
  
 const marketScopeLabel = (scope: MarketScope): string =>
     MARKET_SCOPE_OPTIONS.find(option => option.value === scope)?.label ?? MARKET_SCOPE_OPTIONS[2].label;
- 
+
+/** The top-two Matches rule is measured on 1-second market speed only. */
+const topTwoMatchRule = (state: ScanState): boolean =>
+    state.analysis_method === 'logic' && state.logic.DIGITMATCH === 'top_two';
+
+/** MODE 2 is the rule engine fixed to the Even/Odd parity group contracts. */
+const parityMode = (state: ScanState): boolean => state.analysis_method === 'parity';
+
+/** MODE 3 is the rule engine fixed to the matches gap strategy. */
+const matchesMode = (state: ScanState): boolean => state.analysis_method === 'matches';
+
+/** MODE 4 is the rule engine fixed to the two Over 2 strategies. */
+const over2Mode = (state: ScanState): boolean => state.analysis_method === 'over2';
+
+/** Whether the bot adds a last-digit entry gate in the current mode. */
+const entryGateActive = (state: ScanState): boolean =>
+    !parityMode(state) &&
+    !over2Mode(state) &&
+    (matchesMode(state) || state.risk.use_entry_digit || topTwoMatchRule(state));
+
 const FocusMarketSelect = ({ state, disabled }: { state: ScanState; disabled?: boolean }) => {
-    const options = state.markets.filter(market => marketInScope(market.symbol, state.market_scope));
+    const ones_only = topTwoMatchRule(state);
+    const all_markets = matchesMode(state) || over2Mode(state);
+    const options = state.markets.filter(market =>
+        all_markets
+            ? true
+            : ones_only
+              ? isOneSecondSymbol(market.symbol)
+              : marketInScope(market.symbol, state.market_scope)
+    );
     const locked = state.scanning || state.bot.status === 'running' || state.bot.status === 'starting';
     return (
         <label className='da-field'>
@@ -141,29 +158,45 @@ const FocusMarketSelect = ({ state, disabled }: { state: ScanState; disabled?: b
     );
 };
  
-const MarketScopeField = ({ state }: { state: ScanState }) => (
-    <label className='da-field'>
-        <span className='da-label'>{localize('MARKET SCOPE')}</span>
-        <select
-            value={state.market_scope}
-            onChange={event => scanAnalyser.setMarketScope(event.target.value as MarketScope)}
-            disabled={state.scanning || state.bot.status === 'running' || state.bot.status === 'starting'}
-            aria-label={localize('Market scope')}
-            data-testid='market-scope'
-        >
-            {MARKET_SCOPE_OPTIONS.map(option => (
-                <option key={option.value} value={option.value}>
-                    {localize(option.label)}
-                </option>
-            ))}
-        </select>
-        <p className='da-note'>
-            {localize(
-                'Flat indices are the R_* volatility series; 1-second markets are the 1HZ* series. The scan only analyses markets inside this scope.'
+const MarketScopeField = ({ state }: { state: ScanState }) => {
+    const ones_only = topTwoMatchRule(state);
+    const matches = matchesMode(state);
+    return (
+        <label className='da-field'>
+            <span className='da-label'>{localize('MARKET SCOPE')}</span>
+            <select
+                value={state.market_scope}
+                onChange={event => scanAnalyser.setMarketScope(event.target.value as MarketScope)}
+                disabled={ones_only || matches || state.scanning || state.bot.status === 'running' || state.bot.status === 'starting'}
+                aria-label={localize('Market scope')}
+                data-testid='market-scope'
+            >
+                {MARKET_SCOPE_OPTIONS.map(option => (
+                    <option key={option.value} value={option.value}>
+                        {localize(option.label)}
+                    </option>
+                ))}
+            </select>
+            <p className='da-note'>
+                {localize(
+                    'Flat indices are the R_* volatility series; 1-second markets are the 1HZ* series. The scan only analyses markets inside this scope.'
+                )}
+            </p>
+            {ones_only && (
+                <p className='da-note' data-testid='top-two-scope-note'>
+                    {localize('The top-two Matches rule scans 1-second markets (1HZ*) only, whatever scope is selected.')}
+                </p>
             )}
-        </p>
-    </label>
-);
+            {matches && (
+                <p className='da-note' data-testid='matches-scope-note'>
+                    {localize(
+                        'MODE 3 measures the real tick speed of every open digit market and scans only those delivering a tick every 1.5 seconds or faster; slow flat indices are excluded whatever scope is selected.'
+                    )}
+                </p>
+            )}
+        </label>
+    );
+};
  
 const streamLine = (state: ScanState): string => {
     const streams = state.streams;
@@ -309,20 +342,23 @@ const Switch = ({
     label,
     testid,
     hint,
+    disabled = false,
 }: {
     checked: boolean;
     onChange: (next: boolean) => void;
     label: string;
     testid: string;
     hint: string;
+    disabled?: boolean;
 }) => (
     <div className='da-switch-row'>
         <button
             type='button'
             role='switch'
             aria-checked={checked}
-            className={clsx('da-switch', { 'is-on': checked })}
-            onClick={() => onChange(!checked)}
+            className={clsx('da-switch', { 'is-on': checked, 'is-disabled': disabled })}
+            onClick={() => (disabled ? undefined : onChange(!checked))}
+            disabled={disabled}
             data-testid={testid}
         >
             <span className='da-switch__track' aria-hidden='true'>
@@ -354,38 +390,39 @@ const AutomaticTradingField = ({ state }: { state: ScanState }) => {
     );
 };
  
-const LiveTradingField = ({ state }: { state: ScanState }) => {
-    const on = state.risk.live_execution;
-    const demo = state.demo?.is_virtual !== false;
-    return (
-        <Switch
-            checked={on}
-            onChange={enabled => scanAnalyser.setRisk({ live_execution: enabled })}
-            label={localize('LIVE TRADING')}
-            testid='live-trading-switch'
-            hint={
-                demo
-                    ? localize('Off. This is a demo account; the switch only matters after you switch to a real account.')
-                    : on
-                      ? localize('On: RUN BOT places real-money trades on this account. Turn it off to block live execution.')
-                      : localize('Off: real-account execution is blocked. Turn it on to allow real-money trades.')
-            }
-        />
-    );
-};
- 
 const EntryDigitField = ({ state }: { state: ScanState }) => {
-    const on = state.risk.use_entry_digit;
+    const rule = topTwoMatchRule(state);
+    const parity = parityMode(state);
+    const matches = matchesMode(state);
+    const over2 = over2Mode(state);
+    const on = !parity && !over2 && (state.risk.use_entry_digit || rule || matches);
     return (
         <Switch
             checked={on}
             onChange={enabled => scanAnalyser.setRisk({ use_entry_digit: enabled })}
+            disabled={rule || parity || matches || over2}
             label={localize('USE ENTRY DIGIT')}
             testid='entry-digit-toggle'
             hint={
-                on
-                    ? localize('On: the bot waits for the analysis entry digit before every trade.')
-                    : localize('Off: the bot buys immediately and never waits for a digit.')
+                parity
+                    ? localize(
+                          'MODE 2 trades the Even/Odd group, so there is no digit to wait for. The parity rule itself must hold before the bot trades.'
+                      )
+                    : over2
+                      ? localize(
+                            'MODE 4 has no fixed digit gate: the bot waits for the selected Over 2 strategy trigger and revalidates the 1000-tick statistics before every trade.'
+                        )
+                      : matches
+                        ? localize(
+                              'Always on for MODE 3: the bot waits until the last digit is the most appearing digit, and this gate cannot be switched off.'
+                          )
+                      : rule
+                        ? localize(
+                              'Always on for the top-two rule: the bot waits for the most appearing digit before buying, and this gate cannot be switched off.'
+                          )
+                        : on
+                          ? localize('On: the bot waits for the analysis entry digit before every trade.')
+                          : localize('Off: the bot buys immediately and never waits for a digit.')
             }
         />
     );
@@ -526,6 +563,8 @@ const TARGET_DIGITS: Record<ScanFamily, number[]> = {
     DIGITDIFF: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
     DIGITOVER: [0, 1, 2, 3, 4, 5, 6, 7, 8],
     DIGITUNDER: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    DIGITEVEN: [],
+    DIGITODD: [],
 };
  
 /** Barrier a family starts on the moment its box is ticked (Over and Under only). */
@@ -541,24 +580,108 @@ const targetLabel = (family: ScanFamily, digit: number | 'all'): string => {
     if (family === 'DIGITUNDER') {
         return digit === 'all' ? `${localize('Under')} · ${localize('all barrier digits')}` : `${localize('Under')} ${digit}`;
     }
+    if (family === 'DIGITEVEN') return `${localize('Even')} · ${localize('0, 2, 4, 6, 8')}`;
+    if (family === 'DIGITODD') return `${localize('Odd')} · ${localize('1, 3, 5, 7, 9')}`;
     if (family === 'DIGITMATCH') return `${localize('Matches')} · ${localize('all digits')}`;
     return `${localize('Differs')} · ${localize('all digits')}`;
 };
  
-const AnalysisMethodField = ({ state }: { state: ScanState }) => (
-    <label className='da-field'>
-        <span className='da-label'>{localize('ANALYSIS METHOD')}</span>
-        <select
-            value={state.analysis_method}
-            onChange={event => scanAnalyser.setAnalysisMethod(event.target.value as AnalysisMethod)}
-            disabled={state.scanning}
-            aria-label={localize('Analysis method')}
-            data-testid='analysis-method'
+/**
+ * The verdict the engine reached, shown right under the analysis method the
+ * user picked. TRADE appears only for a validated edge; everything else is an
+ * explicit NO TRADE with the checks that refused it.
+ */
+const DecisionLine = ({ decision }: { decision: Decision | null | undefined }) => {
+    if (!decision) return null;
+    const trade = decision.action === 'TRADE';
+    return (
+        <div
+            className={clsx('da-decision', trade ? 'da-decision--trade' : 'da-decision--no-trade')}
+            data-testid='decision-trigger'
+            data-action={decision.action}
         >
-            <option value='ai'>{localize('AI analysis — live ensemble model')}</option>
-            <option value='logic'>{localize('AI logic analysis — rule engine')}</option>
-        </select>
-    </label>
+            <span className='da-decision__badge'>{trade ? localize('TRADE') : localize('NO TRADE')}</span>
+            <div className='da-decision__body'>
+                <strong data-testid='decision-headline'>{decision.headline}</strong>
+                {decision.triggers.slice(0, 2).map(trigger => (
+                    <small key={trigger}>{trigger}</small>
+                ))}
+            </div>
+        </div>
+    );
+};
+
+const DECISION_CHECK_LABELS: Record<Decision['checks'][number]['key'], string> = {
+    probability: 'Probability vs break-even',
+    ev: 'Expected value',
+    significance: 'Statistical significance',
+    sample: 'Sample size',
+    reliability: 'Model reliability',
+    oos: 'Out-of-sample replay',
+};
+
+/** The full gate-by-gate trigger behind the current decision. */
+const DecisionCard = ({ decision, statsRule = false }: { decision: Decision; statsRule?: boolean }) => {
+    const trade = decision.action === 'TRADE';
+    const labels = statsRule
+        ? { ...DECISION_CHECK_LABELS, probability: 'Target digit share', ev: 'Payout quote' }
+        : DECISION_CHECK_LABELS;
+    return (
+        <section
+            className={clsx('da-decision-card', trade ? 'da-decision-card--trade' : 'da-decision-card--no-trade')}
+            data-testid='decision-card'
+            data-action={decision.action}
+        >
+            <div className='da-decision-card__top'>
+                <span className='da-decision__badge'>{trade ? localize('TRADE') : localize('NO TRADE')}</span>
+                <strong data-testid='decision-headline'>{decision.headline}</strong>
+            </div>
+            <ul className='da-list da-decision-card__checks' data-testid='decision-checks'>
+                {decision.checks.map(check => (
+                    <li key={check.key} data-ok={check.ok === null ? 'pending' : check.ok ? 'pass' : 'fail'}>
+                        <span className='da-decision-card__mark' aria-hidden='true'>
+                            {check.ok === null ? '…' : check.ok ? '✓' : '✗'}
+                        </span>
+                        <span>
+                            <strong>{localize(labels[check.key])}</strong> — {check.detail}
+                        </span>
+                    </li>
+                ))}
+            </ul>
+            <p className='da-note'>
+                {trade
+                    ? localize(
+                          'Executes only while this verdict holds. Run the walk-forward replay to confirm the edge on unseen ticks.'
+                      )
+                    : localize(
+                          'The engine returns NO TRADE rather than trade a weak signal. Widen the targets or scan again later.'
+                      )}
+            </p>
+        </section>
+    );
+};
+
+const AnalysisMethodField = ({ state }: { state: ScanState }) => (
+    <>
+        <label className='da-field'>
+            <span className='da-label'>{localize('ANALYSIS METHOD')}</span>
+            <select
+                value={state.analysis_method}
+                onChange={event => scanAnalyser.setAnalysisMethod(event.target.value as AnalysisMethod)}
+                disabled={state.scanning}
+                aria-label={localize('Analysis method')}
+                data-testid='analysis-method'
+            >
+                <option value='ai'>{localize('AI analysis — live ensemble model')}</option>
+                <option value='logic'>{localize('AI logic analysis — rule engine')}</option>
+                <option value='parity'>{localize('MODE 2 — parity analysis (Even/Odd)')}</option>
+                <option value='matches'>{localize('MODE 3 — Matches gap / Differs pair')}</option>
+                <option value='over2'>{localize('MODE 4 — Over 2 (statistical / sequence)')}</option>
+                <option value='reset'>{localize('MODE 5 — Reset Call / Reset Put strategy')}</option>
+            </select>
+        </label>
+        <DecisionLine decision={state.last_decision} />
+    </>
 );
  
 /**
@@ -630,8 +753,18 @@ const LogicRuleFields = ({ state }: { state: ScanState }) => {
                             <option value='appearance'>
                                 {localize('Most/least appearing digits — appear/disappear patterns')}
                             </option>
+                            <option value='top_two'>
+                                {localize('Top two digits — gap ≤ 0.30% (1s markets · 1-tick)')}
+                            </option>
                         </select>
                     </label>
+                    {state.logic.DIGITMATCH === 'top_two' && (
+                        <p className='da-note' data-testid='logic-top-two-note'>
+                            {localize(
+                                'Runs on 1-second markets only. Use entry digit switches on automatically: the most appearing digit is the entry gate and the second most appearing digit is the Matches target over the last 1000 ticks; both must be unique, so when digits tie the rule waits for the market to settle. Their percentages must be within 0.30 points. Duration defaults to 1 tick, and the payout quote is not part of this rule.'
+                            )}
+                        </p>
+                    )}
                     <LogicDigitPicker state={state} />
                 </>
             )}
@@ -722,7 +855,8 @@ const DigitTargets = ({ state }: { state: ScanState }) => {
                 {FAMILY_ORDER.map(family => {
                     const value = state.targets[family];
                     const on = value !== undefined;
-                    const every_digit = family === 'DIGITMATCH' || family === 'DIGITDIFF' || value === 'all';
+                    const every_digit =
+                        family === 'DIGITMATCH' || family === 'DIGITDIFF' || isGroupFamily(family) || value === 'all';
                     return (
                         <li key={family} className={clsx('da-target', { 'is-on': on })}>
                             <label className='da-check'>
@@ -747,7 +881,11 @@ const DigitTargets = ({ state }: { state: ScanState }) => {
                             </label>
                             {on && (every_digit ? (
                                 <span className='da-target__all' data-testid={`target-all-${family}`}>
-                                    {localize('all digits')}
+                                    {isGroupFamily(family)
+                                        ? family === 'DIGITEVEN'
+                                            ? localize('0, 2, 4, 6, 8')
+                                            : localize('1, 3, 5, 7, 9')
+                                        : localize('all digits')}
                                 </span>
                             ) : (
                                 <select
@@ -779,6 +917,187 @@ const DigitTargets = ({ state }: { state: ScanState }) => {
     );
 };
  
+/** MODE 2 pins the scan to the Even/Odd group contracts on every market. */
+const ParityTargets = () => (
+    <section className='da-section da-targets' data-testid='parity-targets'>
+        <span className='da-label'>{localize('PARITY TARGETS')}</span>
+        <p className='da-note'>
+            {localize(
+                'MODE 2 analyses the two Even/Odd group contracts on every market. The stronger side that clears the group rule becomes the signal.'
+            )}
+        </p>
+        <ul className='da-targets__list'>
+            <li className='da-target is-on'>
+                <span className='da-check'>{localize('Even')}</span>
+                <span className='da-target__all'>0, 2, 4, 6, 8</span>
+            </li>
+            <li className='da-target is-on'>
+                <span className='da-check'>{localize('Odd')}</span>
+                <span className='da-target__all'>1, 3, 5, 7, 9</span>
+            </li>
+        </ul>
+        <p className='da-note' data-testid='mode2-rule-note'>
+            {localize(
+                'Rule: the Even or Odd group must hold at least 52% of the last 1000 ticks, 3 of 4 equal sub-windows must agree, and the last 200 ticks must stay on that side. The bot exits when the group falls below half of the last 200 ticks.'
+            )}
+        </p>
+    </section>
+);
+
+/** MODE 3 lets either of its two strategies run alone or both together. */
+const Mode3Selection = ({ state }: { state: ScanState }) => {
+    const { matches_on, differs_on } = state.logic;
+    return (
+        <section className='da-section' data-testid='mode3-selection'>
+            <span className='da-label'>{localize('MODE 3 STRATEGIES')}</span>
+            <p className='da-note'>
+                {localize(
+                    'Choose which strategies MODE 3 analyses. You can run both together, or keep only one and leave the other switched off. At least one strategy stays on.'
+                )}
+            </p>
+            <label className='da-check' data-testid='mode3-toggle-matches'>
+                <input
+                    type='checkbox'
+                    checked={matches_on}
+                    disabled={state.scanning || (matches_on && !differs_on)}
+                    onChange={event => scanAnalyser.setMode3Strategy('matches', event.target.checked)}
+                />
+                {localize('Matches gap strategy')}
+            </label>
+            <label className='da-check' data-testid='mode3-toggle-differs'>
+                <input
+                    type='checkbox'
+                    checked={differs_on}
+                    disabled={state.scanning || (differs_on && !matches_on)}
+                    onChange={event => scanAnalyser.setMode3Strategy('differs', event.target.checked)}
+                />
+                {localize('Differs pair strategies')}
+            </label>
+        </section>
+    );
+};
+
+/** MODE 3 pins the scan to the Matches gap rule across the fastest digit markets. */
+const MatchesStrategy = () => (
+    <section className='da-section da-targets' data-testid='matches-strategy'>
+        <span className='da-label'>{localize('MATCHES GAP STRATEGY')}</span>
+        <p className='da-note'>{localize('MODE 3 trades DIGITMATCH on the most appearing digit, targeting the second most appearing digit.')}</p>
+        <ul className='da-targets__list'>
+            <li className='da-target is-on'>
+                <span className='da-check'>{localize('Entry digit')}</span>
+                <span className='da-target__all'>{localize('most appearing digit')}</span>
+            </li>
+            <li className='da-target is-on'>
+                <span className='da-check'>{localize('Matches target')}</span>
+                <span className='da-target__all'>{localize('second most appearing digit')}</span>
+            </li>
+            <li className='da-target is-on'>
+                <span className='da-check'>{localize('Duration')}</span>
+                <span className='da-target__all'>{localize('1 tick')}</span>
+            </li>
+        </ul>
+        <p className='da-note' data-testid='matches-rule-note'>
+            {localize(
+                'Rule: over the last 1000 ticks the two most appearing digits must be unique and their percentages must differ by 0.10% to 0.30%, inclusive. The bot buys when the last digit is the most appearing digit and revalidates the clauses immediately before each purchase. A tie, a gap below 0.10% or above 0.30% means no trade.'
+            )}
+        </p>
+        <p className='da-note'>
+            {localize(
+                'The scan measures real tick delivery on every open digit market and analyses only markets ticking at 1.5 seconds or faster, so slow flat indices are excluded.'
+            )}
+        </p>
+    </section>
+);
+
+/** MODE 3's two independent Differs lanes. */
+const DiffersStrategy = () => (
+    <section className='da-section da-targets' data-testid='differs-strategy'>
+        <span className='da-label'>{localize('DIFFERS PAIR STRATEGIES')}</span>
+        <p className='da-note'>
+            {localize(
+                'Two independent Differs lanes run alongside Matches on every scanned market. Each lane reads the market’s own rolling 1000 ticks, recalculates every tick and never shares data with another market.'
+            )}
+        </p>
+        <ul className='da-targets__list'>
+            {DIFFERS_LANES.map(lane => (
+                <li className='da-target is-on' key={lane.id} data-testid={`differs-lane-${lane.id.toLowerCase()}`}>
+                    <span className='da-check'>
+                        {lane.id} · {localize('pair')} {lane.pair[0]}/{lane.pair[1]}
+                    </span>
+                    <span className='da-target__all'>
+                        {localize('active only while the most appearing digit is')} {lane.active_when.join(', ')} ·{' '}
+                        {localize('target = lower appearance % of the pair')}
+                    </span>
+                </li>
+            ))}
+            <li className='da-target is-on'>
+                <span className='da-check'>{localize('Entry & duration')}</span>
+                <span className='da-target__all'>
+                    {localize('buy DIGITDIFF on the target when the last digit is the target')} · {DIFFERS_DURATION}{' '}
+                    {localize('ticks')} · {DIFFERS_RUNS} {localize('runs')}
+                </span>
+            </li>
+        </ul>
+        <p className='da-note' data-testid='differs-rule-note'>
+            {localize(
+                'Rule: each lane activates only inside its most appearing digit range; the target is always the strictly lower appearing digit of the pair, and a tie skips the lane. The bot waits until the last digit is the target, revalidates the lane immediately before each purchase and buys the 2-tick Differs contract. Every lane defaults to 2 runs per segment.'
+            )}
+        </p>
+    </section>
+);
+
+/** MODE 4: selects one Over 2 mode alone, or both together. */
+const Over2Strategy = ({ state }: { state: ScanState }) => {
+    const { over2_mode_one, over2_mode_two } = state.logic;
+    return (
+        <section className='da-section da-targets' data-testid='over2-strategy'>
+            <span className='da-label'>{localize('OVER 2 STRATEGIES')}</span>
+            <label className='da-field'>
+                <span className='da-label'>{localize('MODE 4 SELECTION')}</span>
+                <select
+                    value={over2SelectionOf(state.logic)}
+                    onChange={event => scanAnalyser.setOver2Selection(event.target.value as Over2Selection)}
+                    disabled={state.scanning}
+                    aria-label={localize('Over 2 mode selection')}
+                    data-testid='over2-selection'
+                >
+                    <option value='one'>{localize('Mode one only — statistical entry')}</option>
+                    <option value='two'>{localize('Mode two only — sequence entry')}</option>
+                    <option value='both'>{localize('Both modes — mode one and mode two')}</option>
+                </select>
+            </label>
+            <p className='da-note'>
+                {localize(
+                    'Select one Over 2 mode to analyse only that strategy, or choose Both modes to run them together. Each strategy reads its market’s own rolling 1000 ticks, recalculates on every tick and revalidates the statistics immediately before each purchase.'
+                )}
+            </p>
+            <ul className='da-targets__list'>
+                <li className={clsx('da-target', { 'is-on': over2_mode_one })} data-testid='over2-mode-one-row'>
+                    <span className='da-check'>{localize('Mode one — statistical entry')}</span>
+                    <span className='da-target__all'>
+                        {localize('most and second most digits both > 2 · at least two of 0, 1, 2 below')} {pct(OVER2_COLD_FLOOR)}{' '}
+                        · {localize('buy on')} {localize('two cold-digit touches in')} {OVER2_TOUCH_WINDOW} {localize('ticks')} ·{' '}
+                        {OVER2_DURATION} {localize('tick')} · {OVER2_RUNS.M1} {localize('run')}
+                    </span>
+                </li>
+                <li className={clsx('da-target', { 'is-on': over2_mode_two })} data-testid='over2-mode-two-row'>
+                    <span className='da-check'>{localize('Mode two — sequence entry')}</span>
+                    <span className='da-target__all'>
+                        {localize('at least two of 0, 1, 2 below')} {pct(OVER2_COLD_FLOOR)} · {localize('most digit even')} ·{' '}
+                        {localize('second most > 2')} · {OVER2_UPPER_RUN} × 0–{OVER2_UPPER_MAX} → 5–9 → {localize('return')} ·{' '}
+                        {OVER2_DURATION} {localize('tick')} · {OVER2_RUNS.M2} {localize('runs')}
+                    </span>
+                </li>
+            </ul>
+            <p className='da-note' data-testid='over2-rule-note'>
+                {localize(
+                    'Both strategies buy a one-tick Over 2 contract. Mode one activates when the two most appearing digits are both above 2 and at least two of 0, 1, 2 sit below 10%, then waits for the moving window to touch at least two of those cold digits. Mode two also needs the most appearing digit to be even, then waits for three consecutive upper ticks (0–4), at least one lower tick (5–9) and the immediate return to the upper category. A broken sequence resets and no trade fires early.'
+                )}
+            </p>
+        </section>
+    );
+};
+
 /** Market, money and execution settings, collapsed behind a gear on the dashboard. */
 const DashboardSettings = ({ state }: { state: ScanState }) => {
     const [open, set_open] = useState(false);
@@ -828,7 +1147,6 @@ const DashboardSettings = ({ state }: { state: ScanState }) => {
                     <DurationField state={state} />
                     <EntryDigitField state={state} />
                     <AutomaticTradingField state={state} />
-                    <LiveTradingField state={state} />
                     <RescanFields state={state} />
                     <SafetyFields state={state} />
                 </section>
@@ -852,7 +1170,19 @@ const DashboardView = ({ state }: { state: ScanState }) => {
             </p>
  
             <AnalysisMethodField state={state} />
-            <DigitTargets state={state} />
+            {matchesMode(state) ? (
+                <>
+                    <Mode3Selection state={state} />
+                    {state.logic.matches_on && <MatchesStrategy />}
+                    {state.logic.differs_on && <DiffersStrategy />}
+                </>
+            ) : over2Mode(state) ? (
+                <Over2Strategy state={state} />
+            ) : parityMode(state) ? (
+                <ParityTargets />
+            ) : (
+                <DigitTargets state={state} />
+            )}
             {state.analysis_method === 'logic' && <LogicRuleFields state={state} />}
             <DashboardSettings state={state} />
  
@@ -873,9 +1203,7 @@ const DashboardView = ({ state }: { state: ScanState }) => {
                 {streamLine(state)}
             </div>
             <p className='da-note'>
-                {localize(
-                    'Demo is the default execution mode. Real accounts trade only while live trading is on. No outcome is guaranteed; every signal is an estimate from live ticks.'
-                )}
+                {localize('No outcome is guaranteed; every signal is an estimate from live ticks.')}
             </p>
         </div>
     );
@@ -945,7 +1273,6 @@ const SettingsPanel = ({ state }: { state: ScanState }) => {
             <DurationField state={state} />
             <EntryDigitField state={state} />
             <AutomaticTradingField state={state} />
-            <LiveTradingField state={state} />
             <RescanFields state={state} />
             <SafetyFields state={state} />
  
@@ -973,6 +1300,7 @@ const ExecutionActions = ({ state }: { state: ScanState }) => {
     const check = scanAnalyser.previewRisk();
     const starting = state.bot.status === 'starting';
     const best = state.result?.best ?? null;
+    const entry_on = entryGateActive(state);
     const blocked = !check.ok || starting;
     return (
         <>
@@ -983,17 +1311,18 @@ const ExecutionActions = ({ state }: { state: ScanState }) => {
                 onClick={() => void scanAnalyser.runBot()}
                 disabled={blocked || !best}
             >
-                {starting
-                    ? localize('STARTING…')
-                    : state.demo?.is_virtual === false
-                      ? state.risk.live_execution
-                          ? localize('RUN BOT · LIVE')
-                          : localize('RUN BOT · LIVE OFF')
-                      : localize('RUN BOT · DEMO')}
+                {starting ? localize('STARTING…') : localize('RUN BOT')}
             </button>
+            {best && state.result?.decision?.action === 'NO_TRADE' && (
+                <p className='da-note da-note--warning' data-testid='no-trade-warning'>
+                    {localize(
+                        'Engine verdict: NO TRADE — this is not a validated edge. Automatic execution stays off; a manual run is still your call.'
+                    )}
+                </p>
+            )}
             {best && (
                 <p className='da-note' data-testid='entry-gate-note'>
-                    {state.risk.use_entry_digit ? (
+                    {entry_on ? (
                         <>
                             {localize('The bot waits until the last digit is')} <strong>{best.entry_digit}</strong>{' '}
                             {localize('before every trade.')}
@@ -1006,13 +1335,32 @@ const ExecutionActions = ({ state }: { state: ScanState }) => {
                             ) : best.logic ? (
                                 <>
                                     {' '}
-                                    {localize('Rule entry gate: the bot scans for this digit once, then trades the segment.')}
+                                    {best.logic.mode === 'matches_gap'
+                                        ? localize(
+                                              'MODE 3 entry gate: the bot waits for the most appearing digit and revalidates the gap before every trade.'
+                                          )
+                                        : best.logic.mode === 'differs_pairs'
+                                          ? localize(
+                                                'MODE 3 Differs lane: the bot waits for the target digit and revalidates the lane before every trade.'
+                                            )
+                                          : localize(
+                                                'Rule entry gate: the bot scans for this digit once, then trades the segment.'
+                                            )}
                                 </>
                             ) : null}
                         </>
+                    ) : over2Mode(state) && best.logic?.over2_lane ? (
+                        best.logic.over2_lane.id === 'M2'
+                            ? localize(
+                                  'MODE 4 · Over 2 mode two: the bot waits for 3+ upper ticks (0–4), a lower tick (5–9), then the first return to the upper category, and revalidates the 1000-tick statistics before every purchase.'
+                              )
+                            : localize(
+                                  'MODE 4 · Over 2 mode one: the bot waits until the moving window touches two distinct digits among 0, 1, 2, and revalidates the 1000-tick statistics before every purchase.'
+                              )
                     ) : (
                         localize('Entry digit off: the bot buys as soon as the signal is live, without waiting for a digit.')
                     )}
+                    {parityMode(state) && ` ${localize('MODE 2 has no digit gate: it trades the Even/Odd group while the rule holds.')}`}
                 </p>
             )}
             {!check.ok && (
@@ -1219,12 +1567,14 @@ const STATUS_LABELS: Record<ScanStatus, string> = {
  
 const statusLabel = (status: ScanStatus): string => localize(STATUS_LABELS[status]);
  
-/** The verdict the user sees: data problems first, then the signal grade. */
+/** The verdict the user sees: data problems first, then the engine's decision. */
 const resultStatusLabel = (state: ScanState): string => {
     const result = state.result;
     if (!result) return localize('NO VALID SIGNAL');
     if (result.status === 'NO_LIVE_DATA') return localize('MARKET DATA UNAVAILABLE');
     if (result.status === 'INSUFFICIENT_DATA') return localize('INSUFFICIENT DATA');
+    if (result.decision?.action === 'TRADE') return localize('TRADE SIGNAL · VALIDATED');
+    if (result.decision) return localize('NO TRADE');
     if (result.signal_status === 'VALID') return localize('VALID SIGNAL');
     if (result.signal_status === 'WEAK') return localize('WEAK SIGNAL');
     return localize('NO VALID SIGNAL');
@@ -1368,6 +1718,9 @@ const ScanStatusView = ({ state }: { state: ScanState }) => {
                           : localize('No contract met the quality criteria.')}
                 </h3>
                 <p className='da-sub'>{message}</p>
+                {result?.decision && (
+                    <DecisionCard decision={result.decision} statsRule={isDigitStatsRule(result.best?.logic?.mode)} />
+                )}
                 <div className='da-kv'>
                     {rows.map(([label, value]) => (
                         <div key={label}>
@@ -1399,6 +1752,11 @@ const MODE_LABELS: Record<LogicCandidateEvidence['mode'], string> = {
     multilayer: 'Multilayer research',
     appearance: 'Appear/disappear tracking',
     all_digits: 'All-digits analysis',
+    top_two: 'Top-two gap rule',
+    matches_gap: 'Matches gap rule',
+    differs_pairs: 'Differs pair rule',
+    parity: 'Even/Odd group rule',
+    over2: 'Over 2 strategy',
 };
  
 /** The rule clauses, entry pattern, exit rule and every layer behind a logic signal. */
@@ -1414,7 +1772,15 @@ const LogicEvidence = ({ evidence }: { evidence: LogicCandidateEvidence }) => {
                 <span className='da-label'>{localize('RULE ENGINE')}</span>
                 <span>
                     {localize(MODE_LABELS[evidence.mode])} · {evidence.window} {localize('ticks')} ·{' '}
-                    {pct(evidence.threshold)}
+                    {evidence.mode === 'matches_gap'
+                        ? '0.10%–0.30%'
+                        : evidence.mode === 'differs_pairs'
+                          ? evidence.differs_lane
+                              ? `${localize('pair')} ${evidence.differs_lane.pair[0]}/${evidence.differs_lane.pair[1]}`
+                              : localize('lower of pair')
+                          : evidence.mode === 'over2'
+                            ? `${evidence.over2_lane?.label ?? localize('Over 2')} · ${localize('cold <')} ${pct(OVER2_COLD_FLOOR)}`
+                            : pct(evidence.threshold)}
                 </span>
             </div>
             <span className='da-label' data-testid='logic-verdict'>
@@ -1445,6 +1811,97 @@ const LogicEvidence = ({ evidence }: { evidence: LogicCandidateEvidence }) => {
                                     ? localize('the last two ticks match the rule')
                                     : localize('the bot buys only when the pattern fires')
                             }
+                        />
+                    </>
+                ) : evidence.mode === 'parity' ? (
+                    <>
+                        <Metric
+                            label={localize('GROUP CONTRACT')}
+                            value={localize('Even/Odd')}
+                            hint={localize('no barrier digit · the group share is the signal')}
+                        />
+                        <Metric
+                            label={localize('ENTRY STATE')}
+                            value={localize('RULE HOLDS')}
+                            hint={localize('the bot trades while the group rule holds')}
+                        />
+                    </>
+                ) : evidence.mode === 'differs_pairs' ? (
+                    <>
+                        <Metric
+                            label={localize('DIFFERS LANE')}
+                            value={
+                                evidence.differs_lane
+                                    ? `${evidence.differs_lane.id} · ${evidence.differs_lane.pair[0]}/${evidence.differs_lane.pair[1]}`
+                                    : '—'
+                            }
+                            hint={
+                                evidence.differs_lane
+                                    ? `${localize('active while the most appearing digit is')} ${evidence.differs_lane.active_when.join(', ')}`
+                                    : localize('pair strategy')
+                            }
+                        />
+                        <Metric
+                            label={localize('DIFFERS TARGET')}
+                            value={evidence.differs_lane?.target ?? '—'}
+                            hint={localize(
+                                'lower appearance percentage of the pair · the bot waits for this last digit and revalidates the lane before each purchase'
+                            )}
+                        />
+                    </>
+                ) : evidence.mode === 'over2' ? (
+                    <>
+                        <Metric
+                            label={localize('OVER 2 MODE')}
+                            value={evidence.over2_lane ? `${evidence.over2_lane.id} · ${evidence.over2_lane.label}` : '—'}
+                            hint={localize(
+                                'most and second most digits must beat 2 · at least two of 0, 1, 2 below 10% · mode two also needs an even most digit'
+                            )}
+                        />
+                        <Metric
+                            label={localize('STATUS')}
+                            value={evidence.over2_lane?.active ? localize('STATISTICS ACTIVE') : localize('WAITING FOR STATISTICS')}
+                            hint={
+                                evidence.over2_lane
+                                    ? `${localize('most')} ${evidence.over2_lane.most} (${pct(evidence.over2_lane.most_share)}) · ${localize(
+                                          'second'
+                                      )} ${evidence.over2_lane.second} (${pct(evidence.over2_lane.second_share)}) · 0/1/2 ${evidence.over2_lane.low_shares
+                                          .map(pct)
+                                          .join(' / ')}`
+                                    : undefined
+                            }
+                        />
+                        <Metric
+                            label={localize('ENTRY TRIGGER')}
+                            value={evidence.over2_lane?.entry_ready ? localize('SIGNAL READY') : localize('waiting')}
+                            hint={
+                                evidence.over2_lane
+                                    ? evidence.over2_lane.id === 'M2'
+                                        ? `${localize('sequence')}: ${evidence.over2_lane.sequence.upper_run} ${localize(
+                                              'upper'
+                                          )} → ${evidence.over2_lane.sequence.lower_run} ${localize('lower')} → ${
+                                              evidence.over2_lane.sequence.return_from
+                                          } ${localize('prior upper')} · ${evidence.over2_lane.sequence.phase}`
+                                        : `${localize('cold touches in last')} ${OVER2_TOUCH_WINDOW}: ${
+                                              evidence.over2_lane.touched_cold.join(', ') || 'none'
+                                          } (${evidence.over2_lane.touched_cold.length}/2)`
+                                    : undefined
+                            }
+                        />
+                    </>
+                ) : evidence.mode === 'matches_gap' ? (
+                    <>
+                        <Metric
+                            label={localize('ENTRY GATE')}
+                            value={entry.gate_digit}
+                            hint={localize(
+                                'most appearing digit · the bot waits for it and revalidates the gap immediately before each purchase'
+                            )}
+                        />
+                        <Metric
+                            label={localize('MATCHES TARGET')}
+                            value={evidence.most_digits[1] ?? '—'}
+                            hint={localize('second most appearing digit · 0.10%–0.30% behind the entry digit')}
                         />
                     </>
                 ) : (
@@ -1553,6 +2010,142 @@ const LogicEvidence = ({ evidence }: { evidence: LogicCandidateEvidence }) => {
     );
 };
  
+/**
+ * Live state of both MODE 3 Differs lanes on the signal's market, re-derived
+ * from that market's own rolling ticks on every refresh.
+ */
+const DiffersLanesPanel = ({ state }: { state: ScanState }) => {
+    const result = state.result;
+    const best = result?.best ?? null;
+    if (!best) return null;
+    const digits = result?.samples[best.symbol]?.digits ?? [];
+    const lanes = differsLaneStates(digits);
+    const bot = state.bot;
+    const signal = bot.signal ?? null;
+    const running = bot.status === 'running' || bot.status === 'starting';
+    const window = Math.min(digits.length, 1000);
+    return (
+        <section className='da-section' data-testid='differs-status'>
+            <div className='da-meta'>
+                <span className='da-label'>{localize('DIFFERS LANES')}</span>
+                <span>
+                    {best.market_name} · {best.symbol} · {window} {localize('ticks')} · {localize('session')} {bot.wins}W/
+                    {bot.losses}L · {signed(bot.net)}
+                </span>
+            </div>
+            <ul className='da-list'>
+                {lanes.map(lane => {
+                    const status = lane.tie ? localize('TIE · SKIP') : lane.active ? localize('ACTIVE') : localize('INACTIVE');
+                    const executing =
+                        running && signal !== null && signal.contract === 'DIGITDIFF' && signal.target === lane.target;
+                    const execution = executing
+                        ? `${localize('EXECUTING')} ${signal?.label ?? ''}`
+                        : lane.active && !lane.tie
+                          ? lane.entry_ready
+                              ? localize('ENTRY READY')
+                              : localize('WAITING FOR ENTRY DIGIT')
+                          : localize('IDLE');
+                    return (
+                        <li key={lane.id} data-testid={`differs-status-${lane.id.toLowerCase()}`}>
+                            <strong>
+                                {lane.id} · {localize('pair')} {lane.pair[0]}/{lane.pair[1]} · {status}
+                            </strong>
+                            <span>
+                                {localize('most appearing')} {lane.most} ({pct(lane.most_share)}) · {lane.pair[0]}{' '}
+                                {pct(lane.pair_shares[0])} · {lane.pair[1]} {pct(lane.pair_shares[1])} ·{' '}
+                                {localize('target')} {lane.target ?? '—'}
+                            </span>
+                            <span>
+                                {localize('last digit')} {lane.last_digit ?? '—'} · {localize('entry')} {execution} ·{' '}
+                                {DIFFERS_DURATION} {localize('ticks')} · {DIFFERS_RUNS} {localize('runs')}
+                            </span>
+                        </li>
+                    );
+                })}
+            </ul>
+            <p className='da-note'>
+                {localize(
+                    'Each lane recalculates on every tick from this market’s own 1000-tick buffer; the bot revalidates the active lane immediately before each purchase and never overlaps trades.'
+                )}
+            </p>
+        </section>
+    );
+};
+
+/**
+ * Live state of the selected MODE 4 Over 2 strategies on the signal's market,
+ * re-derived from that market's own rolling ticks on every refresh.
+ */
+const Over2StatusPanel = ({ state }: { state: ScanState }) => {
+    const result = state.result;
+    const best = result?.best ?? null;
+    if (!best) return null;
+    const digits = result?.samples[best.symbol]?.digits ?? [];
+    const lanes = over2LaneStates(digits).filter(lane =>
+        lane.id === 'M1' ? state.logic.over2_mode_one : state.logic.over2_mode_two
+    );
+    const bot = state.bot;
+    const signal = bot.signal ?? null;
+    const running = bot.status === 'running' || bot.status === 'starting';
+    const window = Math.min(digits.length, 1000);
+    return (
+        <section className='da-section' data-testid='over2-status'>
+            <div className='da-meta'>
+                <span className='da-label'>{localize('OVER 2 STRATEGIES')}</span>
+                <span>
+                    {best.market_name} · {best.symbol} · {window} {localize('ticks')} · {localize('session')} {bot.wins}W/
+                    {bot.losses}L · {signed(bot.net)}
+                </span>
+            </div>
+            <ul className='da-list'>
+                {lanes.map(lane => {
+                    const status = lane.active ? localize('STATISTICS ACTIVE') : localize('WAITING FOR STATISTICS');
+                    const executing =
+                        running && signal !== null && signal.contract === 'DIGITOVER' && signal.over2_mode === lane.id;
+                    const trigger = lane.entry_ready ? localize('ENTRY SIGNAL READY') : localize('WAITING FOR TRIGGER');
+                    return (
+                        <li key={lane.id} data-testid={`over2-status-${lane.id.toLowerCase()}`}>
+                            <strong>
+                                {lane.id} · {lane.label} · {status}
+                            </strong>
+                            <span>
+                                {localize('most')} {lane.most} ({pct(lane.most_share)}) · {localize('second')} {lane.second} (
+                                {pct(lane.second_share)}) · 0/1/2 {lane.low_shares.map(pct).join(' / ')}
+                            </span>
+                            <span>
+                                {localize('cold digits')}: {lane.cold_digits.join(', ') || 'none'} ({lane.cold_digits.length}/3)
+                                {' · '}
+                                {lane.id === 'M2'
+                                    ? `${localize('sequence')} ${lane.sequence.upper_run} ${localize('upper')} → ${lane.sequence.lower_run} ${localize(
+                                          'lower'
+                                      )} → ${lane.sequence.return_from} ${localize('prior upper')} (${lane.sequence.phase})`
+                                    : `${localize('touches in last')} ${OVER2_TOUCH_WINDOW} ${localize('ticks')}: ${
+                                          lane.touched_cold.join(', ') || 'none'
+                                      } (${lane.touched_cold.length}/2)`}
+                            </span>
+                            <span>
+                                {localize('last digit')} {lane.last_digit ?? '—'} · {localize('entry')}{' '}
+                                {executing
+                                    ? `${localize('EXECUTING')} ${signal?.label ?? ''}`
+                                    : lane.active
+                                      ? trigger
+                                      : localize('IDLE')}{' '}
+                                · {OVER2_DURATION} {localize('tick')} · {OVER2_RUNS[lane.id]}{' '}
+                                {lane.id === 'M1' ? localize('run') : localize('runs')}
+                            </span>
+                        </li>
+                    );
+                })}
+            </ul>
+            <p className='da-note'>
+                {localize(
+                    'Each strategy recalculates on every tick from this market’s own 1000-tick buffer; the bot revalidates the statistics immediately before each purchase and never overlaps trades.'
+                )}
+            </p>
+        </section>
+    );
+};
+
 const ResultsView = ({ state }: { state: ScanState }) => {
     const [details_open, set_details_open] = useState(false);
     const result = state.result;
@@ -1566,6 +2159,7 @@ const ResultsView = ({ state }: { state: ScanState }) => {
         ? `${localize('Valid until')} ${clockLabel(expires_at)}`
         : `${localize('Expired')} · ${localize('run a fresh analysis')}`;
     const duration = effectiveDuration(state.risk, best);
+    const entry_on = entryGateActive(state);
  
     return (
         <div className='da-flow' data-view='results'>
@@ -1573,6 +2167,8 @@ const ResultsView = ({ state }: { state: ScanState }) => {
                 {resultStatusLabel(state)}
             </span>
             <h3 className='da-heading'>{localize('AI SIGNAL')}</h3>
+
+            <DecisionCard decision={result.decision} statsRule={isDigitStatsRule(best.logic?.mode)} />
  
             <article className='da-signal' data-testid='ai-signal'>
                 <div className='da-signal__top'>
@@ -1598,7 +2194,7 @@ const ResultsView = ({ state }: { state: ScanState }) => {
                 </p>
                 <div className='da-signal__entry' data-testid='signal-entry-digit'>
                     <span className='da-label'>{localize('ENTRY DIGIT')}</span>
-                    {state.risk.use_entry_digit ? (
+                    {entry_on ? (
                         <>
                             <strong>{best.entry_digit}</strong>
                             <small>
@@ -1645,6 +2241,10 @@ const ResultsView = ({ state }: { state: ScanState }) => {
             <ExecutionActions state={state} />
  
             {best.logic && <LogicEvidence evidence={best.logic} />}
+
+            {matchesMode(state) && state.logic.differs_on && <DiffersLanesPanel state={state} />}
+
+            {over2Mode(state) && <Over2StatusPanel state={state} />}
  
             <button
                 type='button'
@@ -1699,13 +2299,17 @@ const ResultsView = ({ state }: { state: ScanState }) => {
                         <Metric
                             label={localize('PREDICTION')}
                             value={best.label}
-                            hint={localize('barrier') + ` ${best.target}`}
+                            hint={
+                                best.target === null
+                                    ? localize('group contract · no barrier digit')
+                                    : `${localize('barrier')} ${best.target}`
+                            }
                         />
                         <Metric
                             label={localize('ENTRY DIGIT')}
-                            value={state.risk.use_entry_digit ? best.entry_digit : localize('Off')}
+                            value={entry_on ? best.entry_digit : localize('Off')}
                             hint={
-                                state.risk.use_entry_digit
+                                entry_on
                                     ? best.contract === 'DIGITDIFF'
                                         ? best.entry_verified
                                             ? localize('verified safe entry')
@@ -1748,7 +2352,7 @@ const ResultsView = ({ state }: { state: ScanState }) => {
                         </span>
                         <span>
                             {localize('Entry gate')}:{' '}
-                            {state.risk.use_entry_digit
+                            {entry_on
                                 ? `${localize('last digit is')} ${best.entry_digit} ${localize('before each purchase')}`
                                 : localize('off · buys without waiting for a digit')}
                         </span>
@@ -1756,7 +2360,7 @@ const ResultsView = ({ state }: { state: ScanState }) => {
                             {localize('Duration')}: {duration} {localize('ticks')} ·{' '}
                             {state.risk.duration_mode === 'auto' ? localize('AI-suggested') : localize('manual')}
                         </span>
-                        {state.risk.use_entry_digit && best.contract === 'DIGITDIFF' && best.entry_support ? (
+                        {entry_on && best.contract === 'DIGITDIFF' && best.entry_support ? (
                             <span data-testid='entry-proof'>
                                 {localize('Entry check')}: {localize('target')} {best.target}{' '}
                                 {localize('appeared within')} {best.entry_horizon} {localize('ticks in')}{' '}
@@ -1773,7 +2377,8 @@ const ResultsView = ({ state }: { state: ScanState }) => {
                         {best.priced ? (
                             <>
                                 <span className='da-quote__symbol'>
-                                    {best.symbol} · {best.contract} {best.target}
+                                    {best.symbol} · {best.contract}
+                                    {best.target === null ? '' : ` ${best.target}`}
                                 </span>
                                 <span>
                                     {localize('Ask')} <strong>{money(best.ask_price)}</strong>
@@ -1914,7 +2519,7 @@ const RunningView = ({ state }: { state: ScanState }) => {
                               }`
                             : best
                               ? `${signalDirection(best.contract, best.target)} · ${
-                                    state.risk.use_entry_digit
+                                    entryGateActive(state)
                                         ? `${localize('entry digit')} ${best.entry_digit}`
                                         : localize('no entry gate')
                                 }`
@@ -2032,22 +2637,757 @@ const RunningView = ({ state }: { state: ScanState }) => {
     );
 };
  
+/**
+ * The only account notice in the workspace: it states which account the
+ * connected session belongs to. Execution is never gated by account type.
+ */
+const AccountReminder = ({ state }: { state: ScanState }) => {
+    if (!state.demo?.loginid) return null;
+    const demo = state.demo.is_virtual;
+    return (
+        <div
+            className={clsx('da-account', demo ? 'da-account--demo' : 'da-account--real')}
+            data-testid='account-reminder'
+            data-account={demo ? 'demo' : 'real'}
+            role='status'
+        >
+            {demo ? localize('YOU ARE USING A DEMO ACCOUNT') : localize('YOU ARE USING A REAL ACCOUNT.')}
+        </div>
+    );
+};
+
+// ---------------------------------------------------------------------------
+// MODE 5 — Reset Call / Reset Put
+// ---------------------------------------------------------------------------
+
+const RESET_TARGET_ROWS: { key: 'reset_call' | 'reset_put'; contract: ResetContractType; label: string; note: string }[] = [
+    {
+        key: 'reset_call',
+        contract: 'RESETCALL',
+        label: 'Reset Call',
+        note: 'bullish trend + pullback continuation',
+    },
+    { key: 'reset_put', contract: 'RESETPUT', label: 'Reset Put', note: 'bearish trend + pullback continuation' },
+];
+
+const resetBand = (confidence: number): 'execute' | 'wait' | 'reject' =>
+    confidence >= RESET_EXECUTE_CONFIDENCE ? 'execute' : confidence >= RESET_WAIT_CONFIDENCE ? 'wait' : 'reject';
+
+const resetBandLabel = (confidence: number): string =>
+    confidence >= RESET_EXECUTE_CONFIDENCE
+        ? localize('EXECUTE')
+        : confidence >= RESET_WAIT_CONFIDENCE
+          ? localize('WAIT')
+          : localize('REJECT');
+
+const RESET_SCOPE_OPTIONS: { value: ResetMarketScope; label: string; note: string }[] = [
+    {
+        value: 'ones',
+        label: '1-second indices (1HZ*)',
+        note: 'Volatility 10–100 (1s), the fastest reset markets',
+    },
+    {
+        value: 'flat',
+        label: 'Flat volatility indices (R_10–R_100)',
+        note: 'the standard volatility series',
+    },
+    {
+        value: 'all',
+        label: 'All markets that support reset',
+        note: 'every open market offering a 5-tick reset',
+    },
+];
+
+const ResetMarketScopeField = ({ reset }: { reset: ResetState }) => {
+    const locked = reset.scanning || reset.executing;
+    const current = RESET_SCOPE_OPTIONS.find(option => option.value === reset.market_scope);
+    return (
+        <section className='da-section' data-testid='reset-market-scope'>
+            <span className='da-label'>{localize('MARKET GROUP')}</span>
+            <label className='da-field'>
+                <select
+                    value={reset.market_scope}
+                    onChange={event => resetAnalyser.setMarketScope(event.target.value as ResetMarketScope)}
+                    disabled={locked}
+                    aria-label={localize('Reset market group')}
+                    data-testid='reset-market-scope-select'
+                >
+                    {RESET_SCOPE_OPTIONS.map(option => (
+                        <option key={option.value} value={option.value}>
+                            {localize(option.label)}
+                        </option>
+                    ))}
+                </select>
+                <small className='da-hint'>{localize(current?.note ?? '')}</small>
+            </label>
+            <p className='da-note'>
+                {localize(
+                    'The scan ranks only the markets in this group that the broker actually offers at a 5-tick reset duration. Pick a group before starting the analysis.'
+                )}
+            </p>
+        </section>
+    );
+};
+
+const ResetTargets = ({ state }: { state: ResetState }) => {
+    const locked = state.scanning || state.executing;
+    return (
+        <section className='da-section da-targets' data-testid='reset-targets'>
+            <span className='da-label'>{localize('RESET TARGETS')}</span>
+            <p className='da-note'>
+                {localize(
+                    'Tick the reset contracts to analyse. Every open Deriv market is scanned independently and only the single strongest qualifying signal is shown, with its EMA5/13, RSI7, MACD(5,13,4), ATR7, ADX7 and swing structure.'
+                )}
+            </p>
+            <ul className='da-targets__list'>
+                {RESET_TARGET_ROWS.map(row => {
+                    const on = state.targets[row.key];
+                    return (
+                        <li key={row.key} className={clsx('da-target', { 'is-on': on })}>
+                            <label className='da-check'>
+                                <input
+                                    type='checkbox'
+                                    checked={on}
+                                    disabled={locked}
+                                    onChange={event => resetAnalyser.setTarget(row.key, event.target.checked)}
+                                    aria-label={`${row.label} ${localize('target')}`}
+                                    data-testid={`reset-target-${row.contract}`}
+                                />
+                                {localize(row.label)}
+                            </label>
+                            <span className='da-target__all'>{localize(row.note)}</span>
+                        </li>
+                    );
+                })}
+            </ul>
+            <p className='da-note' data-testid='reset-threshold-note'>
+                {localize('Confidence ≥ 80 executes · 65–79 waits · below 65 is rejected. Duration is fixed at 5 ticks.')}
+            </p>
+            <p className='da-note' data-testid='reset-payoff-note'>
+                {localize(
+                    'Broker quote: a 5-tick Reset pays about 1.58× here, so 63.3% of contracts must win to break even. A 6,000-tick live check measured these setups at about 59–60% wins, so any run is expected to lose slightly on average.'
+                )}
+            </p>
+        </section>
+    );
+};
+
+const ResetSettings = ({ state, reset }: { state: ScanState; reset: ResetState }) => {
+    const risk = state.risk;
+    return (
+        <section className='da-section' data-testid='reset-settings'>
+            <span className='da-label'>{localize('RESET EXECUTION SETTINGS')}</span>
+            <div className='da-grid da-grid--wide'>
+                <NumberField
+                    label={localize('Stake (USD)')}
+                    value={risk.stake}
+                    min={0.35}
+                    step={0.01}
+                    testid='reset-stake-input'
+                    hint={localize('One stake per reset contract.')}
+                    onChange={value => scanAnalyser.setRisk({ stake: Math.round(value * 100) / 100 })}
+                />
+                <NumberField
+                    label={localize('Take profit (USD)')}
+                    value={risk.take_profit}
+                    min={0.01}
+                    step={0.5}
+                    testid='reset-take-profit-input'
+                    onChange={value => scanAnalyser.setRisk({ take_profit: value })}
+                />
+                <NumberField
+                    label={localize('Stop loss (USD)')}
+                    value={risk.stop_loss}
+                    min={0.01}
+                    step={0.5}
+                    testid='reset-stop-loss-input'
+                    hint={localize('Caps session and daily losses; no new contract is bought past it.')}
+                    onChange={value => scanAnalyser.setRisk({ stop_loss: value })}
+                />
+            </div>
+            <Switch
+                checked={reset.bot_mode}
+                onChange={on => resetAnalyser.setBotMode(on)}
+                label={localize('BOT MODE')}
+                testid='reset-bot-mode-switch'
+                hint={
+                    reset.bot_mode
+                        ? localize(
+                              'On: a qualifying signal is handed to the AI Architect, which builds a Reset Call / Reset Put bot from these settings and starts it on the connected account. A bot you started yourself is never touched.'
+                          )
+                        : localize(
+                              'Off: the analyser buys the strongest qualifying reset signal directly in the background. Switch on to build and run an AI Architect bot instead.'
+                          )
+                }
+            />
+            {reset.bot_mode && (
+                <>
+                    <div className='da-grid da-grid--wide'>
+                        <NumberField
+                            label={localize('Number of runs')}
+                            value={Math.max(1, risk.max_trades)}
+                            min={1}
+                            max={1000}
+                            step={1}
+                            testid='reset-max-trades-input'
+                            hint={localize('How many trades the built bot may place before it stops.')}
+                            onChange={value => scanAnalyser.setRisk({ max_trades: Math.max(1, Math.round(value)) })}
+                        />
+                        <NumberField
+                            label={localize('Rescan after losses')}
+                            value={risk.rescan_after_losses}
+                            min={0}
+                            max={50}
+                            step={1}
+                            testid='reset-rescan-after-losses-input'
+                            hint={localize(
+                                'The bot the analyser started is stopped and a fresh analysis rebuilds it after this many consecutive losses. 0 disables the trigger.'
+                            )}
+                            onChange={value => scanAnalyser.setRisk({ rescan_after_losses: Math.round(value) })}
+                        />
+                    </div>
+                    <RecoveryFields state={state} />
+                    {reset.architect && (
+                        <div className='da-statusline' data-testid='reset-architect-status' data-status={reset.architect.status}>
+                            <span
+                                className={clsx('da-dot', { 'da-dot--live': reset.architect.status === 'running' })}
+                                aria-hidden='true'
+                            />
+                            <span>
+                                {localize('AI Architect')}: {reset.architect.message}
+                            </span>
+                        </div>
+                    )}
+                </>
+            )}
+            <AutomaticTradingField state={state} />
+            <p className='da-note'>
+                {localize(
+                    reset.bot_mode
+                        ? 'AUTO TRADE ON builds and starts the reset bot for the strongest signal that clears 80/100. Take profit, stop loss, martingale and the run cap are enforced by the bot itself; rescan-after-losses restarts the analysis on fresh ticks.'
+                        : 'AUTO TRADE ON buys the strongest signal that clears 80/100 on the connected account. AUTO TRADE OFF only displays it for your review, with a manual trade button. Every purchase is revalidated against fresh ticks, the broker’s contract offer and a new proposal first.'
+                )}
+            </p>
+        </section>
+    );
+};
+
+const ResetConfidence = ({ evaluation }: { evaluation: ResetEvaluation }) => {
+    const band = resetBand(evaluation.confidence);
+    return (
+        <div className={clsx('da-confidence', `da-confidence--${band}`)} data-testid='reset-confidence'>
+            <span className='da-confidence__value'>{evaluation.confidence}</span>
+            <span className='da-confidence__unit'>/100</span>
+            <span className='da-confidence__bar' aria-hidden='true'>
+                <span className='da-confidence__fill' style={{ width: `${evaluation.confidence}%` }} />
+            </span>
+            <span className='da-confidence__badge'>{resetBandLabel(evaluation.confidence)}</span>
+        </div>
+    );
+};
+
+const fmtPrice = (value: number): string => (Number.isFinite(value) ? value.toFixed(4) : '—');
+const fmtScore = (value: number): string => (Number.isFinite(value) ? value.toFixed(1) : '—');
+
+const ResetSignalCard = ({ evaluation, executed }: { evaluation: ResetEvaluation; executed: boolean }) => {
+    const indicators = evaluation.indicators;
+    return (
+        <section className='da-block' data-testid='reset-signal' data-contract={evaluation.contract}>
+            <div className='da-metrics'>
+                <Metric
+                    label={localize('MARKET')}
+                    value={evaluation.market_name}
+                    hint={evaluation.symbol}
+                />
+                <Metric
+                    label={localize('CONTRACT')}
+                    value={resetContractLabel(evaluation.contract)}
+                    hint={evaluation.contract}
+                />
+                <Metric
+                    label={localize('DIRECTION')}
+                    value={evaluation.direction === 'up' ? localize('Bullish') : localize('Bearish')}
+                    hint={indicators ? indicators.structure : ''}
+                />
+                <Metric
+                    label={localize('DURATION')}
+                    value={`${RESET_DURATION_TICKS} ${localize('ticks')}`}
+                    hint={localize('fixed reset window')}
+                />
+            </div>
+            <ResetConfidence evaluation={evaluation} />
+            {indicators && (
+                <div className='da-metrics' data-testid='reset-indicators'>
+                    <Metric
+                        label={localize('EMA5 / EMA13')}
+                        value={`${fmtPrice(indicators.ema5)} / ${fmtPrice(indicators.ema13)}`}
+                    />
+                    <Metric label={localize('RSI7')} value={fmtScore(indicators.rsi7)} />
+                    <Metric
+                        label={localize('MACD (5,13,4)')}
+                        value={fmtPrice(indicators.macd)}
+                        hint={`${localize('signal')} ${fmtPrice(indicators.macd_signal)} · ${localize('hist')} ${fmtPrice(
+                            indicators.macd_hist
+                        )}`}
+                    />
+                    <Metric label={localize('ATR7')} value={fmtPrice(indicators.atr7)} />
+                    <Metric
+                        label={localize('ADX7')}
+                        value={fmtScore(indicators.adx7)}
+                        hint={`+DI ${fmtScore(indicators.plus_di)} / -DI ${fmtScore(indicators.minus_di)}`}
+                    />
+                    <Metric
+                        label={localize('STRUCTURE')}
+                        value={indicators.structure}
+                        hint={`${indicators.retracement ? localize('retracement confirmed') : localize('no retracement')} · ${
+                            indicators.continuation ? localize('continuation') : localize('no continuation')
+                        }`}
+                    />
+                </div>
+            )}
+            <ul className='da-list da-check-list' data-testid='reset-checks'>
+                {evaluation.checks.map(check => (
+                    <li key={check.key} data-ok={check.score >= 0.6 ? 'yes' : 'no'}>
+                        <span>
+                            <strong>{check.label}</strong> <small>{check.detail}</small>
+                        </span>
+                        <span>
+                            {Math.round(check.weight * check.score)}/{check.weight}
+                        </span>
+                    </li>
+                ))}
+            </ul>
+            <p className='da-note' data-testid='reset-entry'>
+                {localize('Recommended entry')}: {indicators ? fmtPrice(indicators.price) : '—'} · {evaluation.samples}{' '}
+                {localize('ticks analysed')}
+                {executed ? ` · ${localize('executed this cycle')}` : ''}
+            </p>
+            {evaluation.reasons.length > 0 && (
+                <ul className='da-list da-list--warning' data-testid='reset-reasons'>
+                    {evaluation.reasons.map(reason => (
+                        <li key={reason}>{reason}</li>
+                    ))}
+                </ul>
+            )}
+        </section>
+    );
+};
+
+const ResetDashboard = ({ state }: { state: ScanState }) => {
+    const reset = useResetAnalyser();
+    return (
+        <div className='da-flow' data-view='dashboard' data-testid='reset-dashboard'>
+            <span className='da-eyebrow'>{localize('ROOT INTELLIGENCE')}</span>
+            <h3 className='da-heading'>{localize('RESET CALL / RESET PUT')}</h3>
+            <p className='da-sub'>
+                {localize(
+                    'ROOT scans every open Deriv market, scores Reset Call and Reset Put from live ticks, and returns only the strongest qualifying signal.'
+                )}
+            </p>
+            <AnalysisMethodField state={state} />
+            <ResetMarketScopeField reset={reset} />
+            <ResetTargets state={reset} />
+            <ResetSettings state={state} reset={reset} />
+            <button
+                type='button'
+                className='da-primary'
+                data-testid='start-reset-analysis'
+                onClick={() => void resetAnalyser.startScan()}
+                disabled={reset.scanning || reset.executing}
+            >
+                {reset.executing ? localize('EXECUTING…') : localize('START ANALYSIS')}
+            </button>
+            {reset.error && (
+                <div className='da-banner' data-testid='reset-error'>
+                    {reset.error}
+                </div>
+            )}
+            <div className='da-statusline' data-testid='reset-feed-status'>
+                <span className='da-dot da-dot--live' aria-hidden='true' />
+                {reset.streams
+                    ? `${localize('Live Deriv ticks')} · ${reset.streams.live}/${reset.streams.markets} ${localize(
+                          'markets streaming'
+                      )}`
+                    : localize('The scan hydrates 500 real ticks on every open market before it evaluates.')}
+            </div>
+            <p className='da-note'>
+                {localize('No outcome is guaranteed; every reset signal is an estimate from live ticks.')}
+            </p>
+        </div>
+    );
+};
+
+const ResetScanningView = ({ reset }: { reset: ResetState }) => {
+    const progress = reset.progress;
+    const stage = progress?.stage ?? 0;
+    const percent = Math.max(4, Math.min(100, Math.round(((stage + 1) / RESET_SCAN_STAGES.length) * 100)));
+    return (
+        <div className='da-flow' data-view='scanning' data-testid='reset-scanning'>
+            <span className='da-eyebrow'>{localize('MARKET INTELLIGENCE')}</span>
+            <h3 className='da-heading da-heading--inline'>
+                {localize('Scanning markets…')}
+                <span className='da-spinner' aria-hidden='true' />
+            </h3>
+            <p className='da-sub'>{progress?.message ?? RESET_SCAN_STAGES[0]}</p>
+            <div className='da-progress' role='progressbar' aria-label={localize('Reset scan progress')} aria-valuenow={percent}>
+                <span className='da-progress__fill' style={{ width: `${percent}%` }} />
+            </div>
+            <div className='da-meta'>
+                <span>
+                    {progress ? `${progress.markets_done} / ${progress.markets_total}` : '0 / 0'} {localize('markets')}
+                </span>
+                <span>
+                    {localize('Stage')} {Math.min(stage + 1, RESET_SCAN_STAGES.length)} / {RESET_SCAN_STAGES.length}
+                </span>
+            </div>
+            <ol className='da-stages'>
+                {RESET_SCAN_STAGES.map((label, index) => (
+                    <li
+                        key={label}
+                        className={clsx('da-stage', {
+                            'is-done': index < stage,
+                            'is-active': index === stage,
+                        })}
+                    >
+                        <span className='da-stage__dot' aria-hidden='true'>
+                            {index < stage ? '✓' : index + 1}
+                        </span>
+                        {localize(label)}
+                    </li>
+                ))}
+            </ol>
+        </div>
+    );
+};
+
+const ResetResultsView = ({ reset, scan }: { reset: ResetState; scan: ScanState }) => {
+    const result = reset.result;
+    if (!result) return <ResetDashboard state={scan} />;
+    const signal = result.signal;
+    const best = signal ?? result.best_rejected;
+    const can_trade =
+        Boolean(signal) &&
+        signal!.confidence >= RESET_EXECUTE_CONFIDENCE &&
+        !result.executed &&
+        !reset.executing &&
+        reset.active?.status !== 'open';
+    return (
+        <div className='da-flow' data-view='results' data-testid='reset-results'>
+            <span className='da-eyebrow'>{localize('RESET INTELLIGENCE')}</span>
+            <h3 className='da-heading' data-testid='reset-headline'>
+                {signal ? localize('Strongest qualifying signal') : localize('NO QUALIFYING SIGNAL')}
+            </h3>
+            <p className='da-sub'>
+                {result.scanned} {localize('open markets scanned')} · {result.evaluated} {localize('evaluated')} ·{' '}
+                {result.stale} {localize('stale')}
+                {result.skipped > 0
+                    ? ` · ${result.skipped} ${localize('without a 5-tick reset offer, skipped')}`
+                    : ''}{' '}
+                · {result.auto ? localize('AUTO TRADE ON') : localize('AUTO TRADE OFF')} ·{' '}
+                {result.bot_mode ? localize('BOT MODE ON') : localize('DIRECT PURCHASE')} ·{' '}
+                {localize(
+                    RESET_SCOPE_OPTIONS.find(option => option.value === result.market_scope)?.label ?? 'All markets'
+                )}
+            </p>
+            {result.bot_mode && reset.architect && (
+                <p
+                    className='da-note'
+                    data-testid='reset-bot-status'
+                    data-status={reset.architect.status}
+                >
+                    {localize('AI Architect')}: {reset.architect.message}
+                </p>
+            )}
+
+            {best ? (
+                <ResetSignalCard evaluation={best} executed={result.executed} />
+            ) : (
+                <div className='da-empty da-empty--insufficient' data-testid='reset-no-data'>
+                    <strong>{localize('No market returned usable live ticks.')}</strong>
+                    <p className='da-note'>{localize('Wait for the feed to reconnect, then run the scan again.')}</p>
+                </div>
+            )}
+            {!signal && best && (
+                <p className='da-note' data-testid='reset-no-qualify-note'>
+                    {localize(
+                        'Its confidence did not reach 65, so ROOT returned NO QUALIFYING SIGNAL instead of forcing a trade. The checks above list why.'
+                    )}
+                </p>
+            )}
+
+            <section className='da-section' data-testid='reset-market-table'>
+                <span className='da-label'>{localize('MARKET SCAN')}</span>
+                <ul className='da-targets__list'>
+                    {result.rows.map(row => (
+                        <li key={row.symbol} className={clsx('da-target', { 'is-on': row.best_confidence >= RESET_WAIT_CONFIDENCE })}>
+                            <span className='da-check'>
+                                {row.market_name} <small>· {row.symbol}</small>
+                            </span>
+                            <span className='da-target__all'>
+                                {localize('Call')} {row.call ? `${row.call.confidence}` : '—'} · {localize('Put')}{' '}
+                                {row.put ? `${row.put.confidence}` : '—'} · {row.status}
+                            </span>
+                        </li>
+                    ))}
+                </ul>
+            </section>
+
+            <div className='da-actions da-actions--controls'>
+                <button
+                    type='button'
+                    className='da-ghost'
+                    onClick={() => void resetAnalyser.startScan()}
+                    disabled={reset.scanning}
+                    data-testid='reset-scan-again'
+                >
+                    {localize('SCAN AGAIN')}
+                </button>
+                {can_trade && (
+                    <button
+                        type='button'
+                        className='da-primary'
+                        onClick={() => resetAnalyser.tradeNow(signal!)}
+                        data-testid='reset-trade-now'
+                    >
+                        {result.bot_mode ? localize('BUILD & RUN BOT') : localize('TRADE NOW')}
+                    </button>
+                )}
+                {result.executed && (
+                    <button
+                        type='button'
+                        className='da-primary'
+                        onClick={() => resetAnalyser.openRunning()}
+                        data-testid='reset-view-contract'
+                    >
+                        {localize('VIEW CONTRACT')}
+                    </button>
+                )}
+                <button type='button' className='da-ghost' onClick={() => resetAnalyser.backToDashboard()}>
+                    {localize('DASHBOARD')}
+                </button>
+            </div>
+            {reset.error && (
+                <div className='da-banner' data-testid='reset-error'>
+                    {reset.error}
+                </div>
+            )}
+        </div>
+    );
+};
+
+const ResetRunningView = ({ reset }: { reset: ResetState }) => {
+    const active = reset.active;
+    const open = active?.status === 'open';
+    const remaining =
+        active?.expiry_epoch && open ? Math.max(0, Math.round(active.expiry_epoch - Date.now() / 1000)) : null;
+    return (
+        <div className='da-flow' data-view='running' data-testid='reset-running'>
+            <span className='da-eyebrow'>{localize('RESET EXECUTION MONITOR')}</span>
+            <h3 className='da-heading da-heading--inline'>
+                <span className={clsx('da-dot', { 'da-dot--live': open })} aria-hidden='true' />
+                {open
+                    ? localize('Reset contract open')
+                    : active
+                      ? `${localize('Reset contract')} ${active.status}`
+                      : localize('No reset contract yet')}
+            </h3>
+            {active ? (
+                <>
+                    <p className='da-sub' data-testid='reset-status'>
+                        {active.reset_status}
+                    </p>
+                    <div className='da-metrics'>
+                        <Metric label={localize('MARKET')} value={active.market_name} hint={active.symbol} />
+                        <Metric
+                            label={localize('CONTRACT')}
+                            value={resetContractLabel(active.contract)}
+                            hint={`#${active.contract_id}`}
+                        />
+                        <Metric
+                            label={localize('ACCOUNT')}
+                            value={active.demo ? localize('DEMO') : localize('REAL')}
+                            hint={active.account}
+                        />
+                        <Metric
+                            label={localize('STAKE')}
+                            value={money(active.stake)}
+                            hint={`${localize('buy')} ${money(active.buy_price)} · ${localize('payout')} ${money(active.payout)}`}
+                        />
+                    </div>
+                    <div className='da-metrics'>
+                        <Metric label={localize('ENTRY SPOT')} value={active.entry_spot ?? '—'} />
+                        <Metric label={localize('RESET BARRIER')} value={active.barrier ?? localize('not reported')} />
+                        <Metric label={localize('CURRENT SPOT')} value={active.current_spot ?? '—'} />
+                        <Metric label={localize('EXIT SPOT')} value={active.exit_spot ?? '—'} />
+                    </div>
+                    <div className='da-metrics'>
+                        <Metric
+                            label={localize('REMAINING')}
+                            value={remaining === null ? '—' : `${remaining}s`}
+                            hint={`${active.duration_ticks} ${localize('ticks')}`}
+                        />
+                        <Metric
+                            label={localize('P/L')}
+                            value={active.profit === null ? '—' : signed(active.profit)}
+                            hint={active.status}
+                        />
+                        <Metric label={localize('CONFIDENCE')} value={`${active.confidence}/100`} />
+                        <Metric
+                            label={localize('PURCHASED')}
+                            value={clockLabel(active.purchased_at)}
+                            hint={active.settled_at ? `settled ${clockLabel(active.settled_at)}` : localize('open')}
+                        />
+                    </div>
+                </>
+            ) : reset.architect ? (
+                <>
+                    <p className='da-sub' data-testid='reset-bot-status' data-status={reset.architect.status}>
+                        {reset.architect.message}
+                    </p>
+                    <div className='da-metrics'>
+                        <Metric
+                            label={localize('CONTRACT')}
+                            value={reset.architect.contract ? resetContractLabel(reset.architect.contract) : '—'}
+                            hint={localize('AI Architect bot')}
+                        />
+                        <Metric label={localize('MARKET')} value={reset.architect.symbol ?? '—'} />
+                        <Metric
+                            label={localize('BOT MODE')}
+                            value={localize('ON')}
+                            hint={reset.architect.owned ? localize('started by this session') : localize('not owned by this session')}
+                        />
+                        <Metric label={localize('STATUS')} value={reset.architect.status} />
+                    </div>
+                    <p className='da-note'>
+                        {localize(
+                            'The AI Architect bot trades Reset Call / Reset Put on the connected account with the stake, take profit, stop loss, run cap and martingale configured in the reset settings. Its settled trades feed the rescan-after-losses trigger.'
+                        )}
+                    </p>
+                </>
+            ) : (
+                <p className='da-note'>{localize('No reset contract has been executed yet.')}</p>
+            )}
+
+            <div className='da-metrics' data-testid='reset-stats'>
+                <Metric
+                    label={localize('SETTLED TRADES')}
+                    value={reset.stats.trades}
+                    hint={`${reset.stats.wins} ${localize('won')} · ${reset.stats.losses} ${localize('lost')}`}
+                />
+                <Metric label={localize('WIN RATE')} value={pct(reset.stats.win_rate)} hint={localize('settled only')} />
+                <Metric
+                    label={localize('TOTAL P/L')}
+                    value={signed(reset.stats.pnl)}
+                    hint={`${localize('today')} ${signed(reset.daily_pnl)}`}
+                />
+                <Metric label={localize('SESSION')} value={reset.scanning ? localize('scanning') : localize('ready')} hint={localize('reset engine')} />
+            </div>
+
+            {reset.history.length > 0 && (
+                <section className='da-section' data-testid='reset-records'>
+                    <span className='da-label'>{localize('PERFORMANCE RECORDS')}</span>
+                    <ul className='da-targets__list'>
+                        {reset.history.slice(0, 8).map(record => (
+                            <li
+                                key={`${record.contract_id}-${record.purchased_at}`}
+                                className={clsx('da-target', {
+                                    'is-on': (record.profit ?? 0) > 0,
+                                })}
+                            >
+                                <span className='da-check'>
+                                    {record.market_name} <small>· {resetContractLabel(record.contract)}</small>
+                                </span>
+                                <span className='da-target__all'>
+                                    #{record.contract_id} · {record.confidence}/100 ·{' '}
+                                    {record.profit === null ? '—' : signed(record.profit)} · {record.status}
+                                </span>
+                            </li>
+                        ))}
+                    </ul>
+                </section>
+            )}
+
+            <div className='da-actions da-actions--controls'>
+                <button
+                    type='button'
+                    className='da-ghost'
+                    onClick={() => void resetAnalyser.startScan()}
+                    disabled={reset.scanning}
+                    data-testid='reset-scan-again'
+                >
+                    {localize('SCAN AGAIN')}
+                </button>
+                {reset.architect?.owned && (
+                    <button
+                        type='button'
+                        className='da-primary da-primary--danger'
+                        onClick={() => resetAnalyser.stopArchitectBot()}
+                        data-testid='reset-stop-bot'
+                    >
+                        {localize('STOP BOT')}
+                    </button>
+                )}
+                <button
+                    type='button'
+                    className='da-ghost'
+                    onClick={() => resetAnalyser.setView('results')}
+                    disabled={!reset.result}
+                >
+                    {localize('BACK TO RESULTS')}
+                </button>
+                <button type='button' className='da-ghost' onClick={() => resetAnalyser.backToDashboard()}>
+                    {localize('DASHBOARD')}
+                </button>
+            </div>
+            {reset.error && (
+                <div className='da-banner' data-testid='reset-error'>
+                    {reset.error}
+                </div>
+            )}
+        </div>
+    );
+};
+
+const ResetWorkspace = ({ state }: { state: ScanState }) => {
+    const reset = useResetAnalyser();
+    useEffect(() => {
+        resetAnalyser.refreshAccount();
+    }, []);
+    if (reset.view === 'scanning') return <ResetScanningView reset={reset} />;
+    if (reset.view === 'results') return <ResetResultsView reset={reset} scan={state} />;
+    if (reset.view === 'running') return <ResetRunningView reset={reset} />;
+    return <ResetDashboard state={state} />;
+};
+
 export const AnalyserWorkspace = ({ onClose, onMinimize }: { onClose?: () => void; onMinimize?: () => void }) => {
     const state = useScanAnalyser();
     const [chat_open, set_chat_open] = useState(false);
-    const drag = usePanelDrag();
+    const drag = useFloatingPanelDrag('ai-floating-panel');
+    // MODE 5 runs on the reset controller with its own views, feed and scanner.
+    const reset_mode = state.analysis_method === 'reset';
  
     useEffect(() => {
-        scanAnalyser.refreshAccount();
+        // The connected account can change while the panel is open, so keep
+        // the reminder and the execution context in step with the session.
+        const refresh = () => scanAnalyser.refreshAccount();
+        refresh();
+        const timer = window.setInterval(refresh, 2000);
+        document.addEventListener('visibilitychange', refresh);
+        window.addEventListener('focus', refresh);
+        return () => {
+            window.clearInterval(timer);
+            document.removeEventListener('visibilitychange', refresh);
+            window.removeEventListener('focus', refresh);
+        };
     }, []);
  
     useEffect(() => {
-        if (state.view !== 'dashboard') return;
+        if (reset_mode || state.view !== 'dashboard') return;
         void scanAnalyser.loadMarkets();
-    }, [state.view]);
+    }, [state.view, reset_mode]);
  
     useEffect(() => {
-        if (state.view !== 'results') return;
+        if (reset_mode || state.view !== 'results') return;
         // Re-analyses the focused market as new ticks land and re-quotes the
         // best candidate only when its price has aged.
         const refresh = () => void scanAnalyser.refreshLive();
@@ -2058,10 +3398,10 @@ export const AnalyserWorkspace = ({ onClose, onMinimize }: { onClose?: () => voi
             window.clearInterval(timer);
             document.removeEventListener('visibilitychange', refresh);
         };
-    }, [state.view]);
+    }, [state.view, reset_mode]);
  
     useEffect(() => {
-        if (state.view !== 'running') return;
+        if (reset_mode || state.view !== 'running') return;
         const refresh = () => {
             scanAnalyser.refreshAccount();
             scanAnalyser.refreshBot();
@@ -2122,11 +3462,19 @@ export const AnalyserWorkspace = ({ onClose, onMinimize }: { onClose?: () => voi
                 </div>
             </header>
  
-            <div className='da__body' key={state.view}>
-                {state.view === 'dashboard' && <DashboardView state={state} />}
-                {state.view === 'scanning' && <ScanningView state={state} />}
-                {state.view === 'results' && <ResultsView state={state} />}
-                {state.view === 'running' && <RunningView state={state} />}
+            <AccountReminder state={state} />
+ 
+            <div className='da__body' key={reset_mode ? 'reset' : state.view}>
+                {reset_mode ? (
+                    <ResetWorkspace state={state} />
+                ) : (
+                    <>
+                        {state.view === 'dashboard' && <DashboardView state={state} />}
+                        {state.view === 'scanning' && <ScanningView state={state} />}
+                        {state.view === 'results' && <ResultsView state={state} />}
+                        {state.view === 'running' && <RunningView state={state} />}
+                    </>
+                )}
             </div>
  
             {chat_open && (

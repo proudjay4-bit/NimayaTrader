@@ -22,6 +22,7 @@ import AiArchitectPanel from '../components/ai-architect-panel/ai-architect-pane
 import AiFloatingAssistant from '../components/ai-floating-assistant/ai-floating-assistant';
 import BlocklyLoading from '../components/blockly-loading';
 import BotStopped from '../components/bot-stopped';
+import DigitDistribution from '../components/digit-distribution/digit-distribution';
 import BotBuilder from '../pages/bot-builder';
 import Main from '../pages/main';
 import './app.scss';
@@ -233,6 +234,7 @@ const AppContent = observer(() => {
                             <BotStopped />
                             <AiFloatingAssistant />
                             <AiArchitectPanel />
+                            <DigitDistribution />
                             <TransactionDetailsModal />
                             {/* React 19 ignores defaultProps on function components, so react-toastify's
                                 ToastContainer defaults must be supplied explicitly or `transition` is undefined. */}

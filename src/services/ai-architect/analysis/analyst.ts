@@ -123,6 +123,10 @@ export function describeWorkspaceXml(xml: string): string {
     const duration_unit = fieldText(doc, 'DURATIONTYPE_LIST');
     const stake = numberUnder(doc, 'AMOUNT');
     const if_blocks = types.filter(type => type === 'controls_if').length;
+    const notify_blocks = types.filter(type => type === 'notify').length;
+    const logs_last_digit = Array.from(doc.querySelectorAll('block[type="notify"]')).some(notify =>
+        Array.from(notify.getElementsByTagNameNS('*', 'block')).some(inner => inner.getAttribute('type') === 'last_digit')
+    );
  
     const lines = [
         `Workspace analysis — ${blocks.length} blocks (${ai_types.length} AI block${ai_types.length === 1 ? '' : 's'})`,
@@ -145,6 +149,13 @@ export function describeWorkspaceXml(xml: string): string {
         lines.push('', 'AI blocks: none.');
     }
     lines.push('', `Entry gate: ${if_blocks ? `${if_blocks} if-block${if_blocks === 1 ? '' : 's'}` : 'no if-block'}.`);
+    lines.push(
+        notify_blocks
+            ? `Journal: ${notify_blocks} notify message${notify_blocks === 1 ? '' : 's'} per cycle${
+                  logs_last_digit ? ', including the live last digit' : ' (no last-digit logging)'
+              }.`
+            : 'Journal: no notify block, so the Journal shows only contract results, not market digits.'
+    );
     return lines.join('\n');
 }
  

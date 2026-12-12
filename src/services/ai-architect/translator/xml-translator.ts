@@ -24,6 +24,20 @@ function createValueNumber(doc: XMLDocument, name: string, num: number): Element
     value.appendChild(createShadowNumber(doc, num));
     return value;
 }
+
+// Trade options pre-create their own default shadow (prediction 1, barrier 1)
+// and this Blockly fork applies XML <shadow> values only through setShadowDom,
+// so a shadow never replaces that connected default. Emitting a real block is
+// the only form that loads with the requested value.
+function createBlockNumber(doc: XMLDocument, num: number, type = 'math_number_positive'): Element {
+    const block = doc.createElement('block');
+    block.setAttribute('type', type);
+    const field = doc.createElement('field');
+    field.setAttribute('name', 'NUM');
+    field.textContent = String(num);
+    block.appendChild(field);
+    return block;
+}
  
 function createVariablesGet(doc: XMLDocument, varName: string): Element {
     const block = doc.createElement('block');
@@ -159,6 +173,59 @@ function createLastDigit(doc: XMLDocument): Element {
     return block;
 }
 
+function createText(doc: XMLDocument, value: string): Element {
+    const block = doc.createElement('block');
+    block.setAttribute('type', 'text');
+    block.appendChild(createField(doc, 'TEXT', value));
+    return block;
+}
+
+function createTextStatement(doc: XMLDocument, value: Element): Element {
+    const block = doc.createElement('block');
+    block.setAttribute('type', 'text_statement');
+    block.appendChild(createValue(doc, 'TEXT', value));
+    return block;
+}
+
+// Digit bots journal the live tick and its last digit every cycle, so the
+// Journal panel shows the same digits the entry gate is judging instead of
+// only the contract results. Returns the chain unlinked: the caller owns the
+// <next> connection, otherwise appendNext here plus appendNext by the caller
+// would give one block two <next> children and Blockly would reject the load.
+function buildJournalLogger(doc: XMLDocument): Element[] {
+    const join = doc.createElement('block');
+    join.setAttribute('type', 'text_join');
+    join.appendChild(createField(doc, 'VARIABLE', 'journal_text'));
+    const stack = doc.createElement('statement');
+    stack.setAttribute('name', 'STACK');
+    stack.appendChild(
+        chainStatements(doc, [
+            createTextStatement(doc, createText(doc, 'Last tick:')),
+            createTextStatement(doc, createTick(doc)),
+            createTextStatement(doc, createText(doc, 'Last digit:')),
+            createTextStatement(doc, createLastDigit(doc)),
+        ])
+    );
+    join.appendChild(stack);
+
+    const notify = doc.createElement('block');
+    notify.setAttribute('type', 'notify');
+    notify.appendChild(createField(doc, 'NOTIFICATION_TYPE', 'info'));
+    notify.appendChild(createField(doc, 'NOTIFICATION_SOUND', 'silent'));
+    const message = doc.createElement('value');
+    message.setAttribute('name', 'MESSAGE');
+    message.appendChild(createVariablesGet(doc, 'journal_text'));
+    notify.appendChild(message);
+
+    return [join, notify];
+}
+
+function createTick(doc: XMLDocument): Element {
+    const block = doc.createElement('block');
+    block.setAttribute('type', 'tick');
+    return block;
+}
+
 function createContractCheck(doc: XMLDocument, result: 'win' | 'loss'): Element {
     const block = doc.createElement('block');
     block.setAttribute('type', 'contract_check_result');
@@ -234,17 +301,32 @@ function chainStatements(doc: XMLDocument, blocks: Element[]): Element {
 
 // An entry gate the translator can express with a native tick-analysis block.
 // A one-shot entry digit still needs the registered latch block, so it keeps
-// falling back to createCapabilityBlock.
-function createEntryGate(doc: XMLDocument, cap: CapabilityRef): Element {
-    if (cap.slug !== 'entry_digit' || cap.params.scan === 'once') return createCapabilityBlock(doc, cap);
+// falling back to createCapabilityBlock. Digit gates read the seeded prediction
+// variable so adjusting the digit once updates the trade and the entry alike;
+// window, counts, mode and scan stay independent fields.
+function createEntryGate(doc: XMLDocument, cap: CapabilityRef, ir: StrategyIR): Element {
+    const usesPrediction = hasVariable(ir, 'prediction');
+    if (cap.slug === 'entry_digit_pattern') {
+        const block = createCapabilityBlock(doc, cap);
+        if (usesPrediction) block.appendChild(createValue(doc, 'THRESHOLD_VAR', createVariablesGet(doc, 'prediction')));
+        return block;
+    }
+    if (cap.slug !== 'entry_digit') return createCapabilityBlock(doc, cap);
     const condition = String(cap.params.condition ?? 'even');
+    const usesValue = condition === 'over' || condition === 'under' || condition === 'equals';
+    if (cap.params.scan === 'once') {
+        const block = createCapabilityBlock(doc, cap);
+        if (usesValue && usesPrediction) block.appendChild(createValue(doc, 'VALUE_VAR', createVariablesGet(doc, 'prediction')));
+        return block;
+    }
     const value = Math.min(9, Math.max(0, Math.round(Number(cap.params.value ?? 0))));
     const digit = createLastDigit(doc);
     if (condition === 'even' || condition === 'odd') {
         return createMathNumberProperty(doc, condition === 'odd' ? 'ODD' : 'EVEN', digit);
     }
     const op = condition === 'over' ? 'GT' : condition === 'under' ? 'LT' : 'EQ';
-    return createLogicCompare(doc, op, digit, createMathNumber(doc, value));
+    const operand = usesPrediction ? createVariablesGet(doc, 'prediction') : createMathNumber(doc, value);
+    return createLogicCompare(doc, op, digit, operand);
 }
  
 function capabilitiesByPlacement(ir: StrategyIR, placement: string): CapabilityRef[] {
@@ -313,19 +395,110 @@ function buildTradeOptionsChain(doc: XMLDocument, market: MarketRef, contract: C
     return marketBlock;
 }
  
+interface BarrierParts {
+    type: '+' | '-' | 'absolute';
+    value: number;
+}
+
+// Signed barriers are offsets from spot; unsigned barriers are absolute prices.
+// The block stores the dropdown type and a positive number separately.
+function splitBarrier(raw: string | number | undefined): BarrierParts | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    const text = String(raw).trim();
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(text)) return undefined;
+    const value = Math.abs(Number(text));
+    if (!Number.isFinite(value)) return undefined;
+    if (text.startsWith('+')) return { type: '+', value };
+    if (text.startsWith('-')) return { type: '-', value };
+    return { type: 'absolute', value };
+}
+
+// Text keeps growth as a percentage (3 for 3%); the block expects a fraction.
+function growthRateFraction(percent: number): string {
+    const fraction = percent >= 1 ? percent / 100 : percent;
+    return String(Math.round(fraction * 10000) / 10000);
+}
+
+function buildExitBlock(doc: XMLDocument, type: string, amount: number): Element {
+    const block = doc.createElement('block');
+    block.setAttribute('type', type);
+    block.appendChild(createField(doc, 'CURRENCY_LIST', 'USD'));
+    block.appendChild(createValueNumber(doc, 'AMOUNT', amount));
+    return block;
+}
+
+function buildAmountInput(doc: XMLDocument, amount: number): Element {
+    const value = doc.createElement('value');
+    value.setAttribute('name', 'AMOUNT');
+    value.appendChild(createShadowNumber(doc, amount));
+    return value;
+}
+
+function buildMultiplierOptions(doc: XMLDocument, ir: StrategyIR): Element {
+    const block = doc.createElement('block');
+    block.setAttribute('type', 'trade_definition_multiplier');
+    block.appendChild(createField(doc, 'MULTIPLIERTYPE_LIST', String(ir.contract?.multiplier ?? 100)));
+    block.appendChild(createField(doc, 'CURRENCY_LIST', 'USD'));
+    block.appendChild(createField(doc, 'AMOUNT_LIMITS', ''));
+    block.appendChild(buildAmountInput(doc, ir.stake ?? 1));
+
+    const exits: Element[] = [];
+    if (ir.contract?.takeProfit) {
+        exits.push(buildExitBlock(doc, 'multiplier_take_profit', ir.contract.takeProfit));
+    }
+    if (ir.contract?.stopLoss) {
+        exits.push(buildExitBlock(doc, 'multiplier_stop_loss', ir.contract.stopLoss));
+    }
+    if (exits.length) {
+        const statement = doc.createElement('statement');
+        statement.setAttribute('name', 'MULTIPLIER_PARAMS');
+        statement.appendChild(chainStatements(doc, exits));
+        block.appendChild(statement);
+    }
+    return block;
+}
+
+function buildAccumulatorOptions(doc: XMLDocument, ir: StrategyIR): Element {
+    const block = doc.createElement('block');
+    block.setAttribute('type', 'trade_definition_accumulator');
+    block.appendChild(createField(doc, 'GROWTHRATE_LIST', growthRateFraction(ir.contract?.growthRate ?? 1)));
+    block.appendChild(createField(doc, 'CURRENCY_LIST', 'USD'));
+    block.appendChild(buildAmountInput(doc, ir.stake ?? 1));
+
+    if (ir.contract?.takeProfit) {
+        const statement = doc.createElement('statement');
+        statement.setAttribute('name', 'ACCUMULATOR_PARAMS');
+        statement.appendChild(buildExitBlock(doc, 'accumulator_take_profit', ir.contract.takeProfit));
+        block.appendChild(statement);
+    }
+    return block;
+}
+
 function buildTradeOptionsBlock(doc: XMLDocument, ir: StrategyIR): Element {
+    const contract = ir.contract;
+    if (contract?.tradeType === 'multiplier') return buildMultiplierOptions(doc, ir);
+    if (contract?.tradeType === 'accumulator') return buildAccumulatorOptions(doc, ir);
+
     const block = doc.createElement('block');
     block.setAttribute('type', 'trade_definition_tradeoptions');
  
-    const needsPrediction = ir.contract?.prediction !== undefined;
+    const barriers = [contract?.barrier, contract?.secondBarrier]
+        .map(splitBarrier)
+        .filter((barrier): barrier is BarrierParts => barrier !== undefined);
+    const needsPrediction = contract?.prediction !== undefined;
+
     const mutation = doc.createElement('mutation');
-    mutation.setAttribute('has_first_barrier', 'false');
-    mutation.setAttribute('has_second_barrier', 'false');
+    mutation.setAttribute('has_first_barrier', String(barriers.length > 0));
+    mutation.setAttribute('has_second_barrier', String(barriers.length > 1));
     mutation.setAttribute('has_prediction', String(needsPrediction));
     block.appendChild(mutation);
  
     block.appendChild(createField(doc, 'DURATIONTYPE_LIST', ir.duration?.unit ?? 't'));
     block.appendChild(createField(doc, 'CURRENCY_LIST', 'USD'));
+    const barrierFields = ['BARRIEROFFSETTYPE_LIST', 'SECONDBARRIEROFFSETTYPE_LIST'];
+    barriers.forEach((barrier, index) => {
+        block.appendChild(createField(doc, barrierFields[index], barrier.type));
+    });
  
     if (ir.duration) {
         block.appendChild(createValueNumber(doc, 'DURATION', ir.duration.value));
@@ -343,8 +516,16 @@ function buildTradeOptionsBlock(doc: XMLDocument, ir: StrategyIR): Element {
         }
     }
     if (needsPrediction) {
-        block.appendChild(createValueNumber(doc, 'PREDICTION', ir.contract!.prediction!));
+        // The seeded prediction variable is the single place the digit lives;
+        // changing it updates trade options, the bulk leg and the entry gates.
+        const prediction =
+            hasVariable(ir, 'prediction') ? createVariablesGet(doc, 'prediction') : createBlockNumber(doc, contract!.prediction!);
+        block.appendChild(createValue(doc, 'PREDICTION', prediction));
     }
+    const barrierInputs = ['BARRIEROFFSET', 'SECONDBARRIEROFFSET'];
+    barriers.forEach((barrier, index) => {
+        block.appendChild(createValue(doc, barrierInputs[index], createBlockNumber(doc, barrier.value)));
+    });
  
     const limits = doc.createElement('field');
     limits.setAttribute('name', 'AMOUNT_LIMITS');
@@ -367,7 +548,29 @@ function buildBeforePurchase(doc: XMLDocument, ir: StrategyIR): Element {
     const multi = dual ?? bulk;
     let purchase: Element;
     if (multi) {
-        purchase = createCapabilityBlock(doc, multi);
+        // A bulk block always repeats the strategy's own contract, so fill any
+        // leg field the capability did not carry. Its digit stays blank on
+        // purpose: the bulk leg inherits the Trade parameters prediction, which
+        // is the single place the AI writes the digit.
+        const resolved =
+            multi.slug === 'bulk_purchase' && ir.contract
+                ? {
+                      slug: multi.slug,
+                      params: {
+                          ...multi.params,
+                          contract: multi.params.contract ?? ir.contract.contractType,
+                          digit: '',
+                          barrier: multi.params.barrier ?? ir.contract.barrier,
+                          barrier2: multi.params.barrier2 ?? ir.contract.secondBarrier,
+                      },
+                  }
+                : multi;
+        purchase = createCapabilityBlock(doc, resolved);
+        if (resolved.slug === 'bulk_purchase') {
+            // Drive the copy count from the seeded variable so it is editable
+            // once at start, matching the "trades to take" knob concept.
+            purchase.appendChild(createValue(doc, 'COUNT_VAR', createVariablesGet(doc, 'bulk_count')));
+        }
     } else {
         purchase = doc.createElement('block');
         purchase.setAttribute('type', 'purchase');
@@ -377,9 +580,9 @@ function buildBeforePurchase(doc: XMLDocument, ir: StrategyIR): Element {
     const entries = capabilitiesByPlacement(ir, 'entry_gate');
     let stackChild: Element = purchase;
     if (entries.length) {
-        let condition = createEntryGate(doc, entries[0]);
+        let condition = createEntryGate(doc, entries[0], ir);
         for (let i = 1; i < entries.length; i++) {
-            condition = createLogicAnd(doc, condition, createEntryGate(doc, entries[i]));
+            condition = createLogicAnd(doc, condition, createEntryGate(doc, entries[i], ir));
         }
         const controlsIf = doc.createElement('block');
         controlsIf.setAttribute('type', 'controls_if');
@@ -396,7 +599,11 @@ function buildBeforePurchase(doc: XMLDocument, ir: StrategyIR): Element {
  
     const statement = doc.createElement('statement');
     statement.setAttribute('name', 'BEFOREPURCHASE_STACK');
-    statement.appendChild(stackChild);
+    statement.appendChild(
+        ir.contract?.category === 'digits'
+            ? chainStatements(doc, [...buildJournalLogger(doc), stackChild])
+            : stackChild
+    );
     block.appendChild(statement);
  
     return block;
@@ -429,20 +636,55 @@ function riskLimit(value: number | undefined): number | undefined {
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-type NativeVariable = { name: string; seed: number };
+// `fromVar` seeds a variable by copying another seeded variable instead of a
+// literal, so the stake can return to the base stake without a second number.
+type NativeVariable = { name: string; seed: number; fromVar?: string };
 
 // Every setting the bot needs is seeded once in "Run once at start" so the
 // block stack reads named variables instead of scattered literals.
+function bulkCount(ir: StrategyIR): number | undefined {
+    const bulk = (ir.capabilities ?? []).find(cap => cap.slug === 'bulk_purchase');
+    if (!bulk) return undefined;
+    const raw = Math.round(Number(bulk.params.count ?? 1));
+    return Number.isFinite(raw) ? Math.min(50, Math.max(1, raw)) : 1;
+}
+
+/**
+ * Recovery state carried into a rebuild. The analyser restarts the bot between
+ * segments, so the seeded stake must resume the live losing streak instead of
+ * dropping back to the base stake and losing the martingale.
+ */
+function carrySeed(ir: StrategyIR): { stake: number; losses: number } | null {
+    const carry = ir.carry;
+    if (!carry) return null;
+    const stake = carry.stake;
+    const losses = carry.losses;
+    if (typeof stake !== 'number' || !Number.isFinite(stake) || stake <= 0) return null;
+    if (typeof losses !== 'number' || !Number.isInteger(losses) || losses <= 0) return null;
+    return { stake, losses };
+}
+
 function nativeVariables(ir: StrategyIR): NativeVariable[] {
     const reverse = reverseMartingaleCap(ir);
     const classic = !!ir.martingale && !reverse;
+    const carry = classic ? carrySeed(ir) : null;
     const vars: NativeVariable[] = [];
     if (reverse || classic) {
-        vars.push({ name: 'stake', seed: martingaleBase(ir) });
+        const base = martingaleBase(ir);
+        vars.push({ name: 'base_stake', seed: base });
+        vars.push({ name: 'stake', seed: carry ? carry.stake : base, fromVar: carry ? undefined : 'base_stake' });
         const factor = Number((classic ? ir.martingale!.factor : reverse!.params.factor) ?? 2);
         vars.push({ name: 'martingale', seed: Number.isFinite(factor) && factor > 0 ? factor : 2 });
     }
-    if (classic) vars.push({ name: 'losses', seed: 0 });
+    if (classic) vars.push({ name: 'losses', seed: carry ? carry.losses : 0 });
+    // The prediction is the single source of the traded digit: trade options and
+    // digit entry gates read this variable instead of repeating the number.
+    const prediction = ir.contract?.prediction;
+    if (typeof prediction === 'number' && Number.isFinite(prediction)) {
+        vars.push({ name: 'prediction', seed: prediction });
+    }
+    const bulk = bulkCount(ir);
+    if (bulk !== undefined) vars.push({ name: 'bulk_count', seed: bulk });
     const takeProfit = riskLimit(ir.risk?.takeProfit);
     const stopLoss = riskLimit(ir.risk?.stopLoss);
     const maxRuns = riskLimit(ir.risk?.maxRuns);
@@ -497,16 +739,16 @@ function buildStakeUpdate(doc: XMLDocument, ir: StrategyIR): Element | null {
     const reverse = reverseMartingaleCap(ir);
     const classic = !!ir.martingale && !reverse;
     if (!classic && !reverse) return null;
-    const base = martingaleBase(ir);
     const win = createContractCheck(doc, 'win');
     const scale = () =>
         createVariablesSet(doc, 'stake', createMathArithmetic(doc, 'MULTIPLY', createVariablesGet(doc, 'stake'), createVariablesGet(doc, 'martingale')));
 
     if (reverse) {
-        return createControlsIf(doc, win, scale(), createVariablesSet(doc, 'stake', createMathNumber(doc, base)));
+        return createControlsIf(doc, win, scale(), createVariablesSet(doc, 'stake', createVariablesGet(doc, 'base_stake')));
     }
 
-    const winSet = createVariablesSet(doc, 'stake', createMathNumber(doc, base));
+    // Reset to the seeded base stake rather than a duplicated literal.
+    const winSet = createVariablesSet(doc, 'stake', createVariablesGet(doc, 'base_stake'));
     appendNext(doc, winSet, createVariablesSet(doc, 'losses', createMathNumber(doc, 0)));
 
     const increment = createMathChange(doc, 'losses', 1);
@@ -607,17 +849,22 @@ export function strategyToXml(ir: StrategyIR): string {
     root.setAttribute('is_dbot', 'true');
  
     const nativeVars = nativeVariables(ir);
+    const declared = nativeVars.map(variable => variable.name);
+    // The journal logger joins its message into this variable before notifying.
+    if (ir.contract?.category === 'digits') declared.push('journal_text');
     const variables = doc.createElement('variables');
-    for (const variable of nativeVars) {
+    for (const name of declared) {
         const node = doc.createElement('variable');
         node.setAttribute('type', '');
-        node.setAttribute('id', `ai_${variable.name}_var`);
-        node.textContent = variable.name;
+        node.setAttribute('id', `ai_${name}_var`);
+        node.textContent = name;
         variables.appendChild(node);
     }
     root.appendChild(variables);
  
-    if (!ir.market || !ir.contract || !ir.duration || ir.stake === undefined) {
+    // Multiplier and accumulator options have no expiry; duration is optional there.
+    const needsDuration = ir.contract?.tradeType !== 'multiplier' && ir.contract?.tradeType !== 'accumulator';
+    if (!ir.market || !ir.contract || (needsDuration && !ir.duration) || ir.stake === undefined) {
         throw new Error('Incomplete strategy: market, contract, duration and stake are required.');
     }
  
@@ -638,10 +885,13 @@ export function strategyToXml(ir: StrategyIR): string {
  
     if (nativeVars.length) {
         // Seed every setting once at start so the first trade and the stop
-        // guard read consistent values from named variables.
+        // guard read consistent values from named variables. `fromVar` entries
+        // copy an earlier seed (base_stake) instead of repeating its literal.
         const initStatement = doc.createElement('statement');
         initStatement.setAttribute('name', 'INITIALIZATION');
-        const seeds = nativeVars.map(v => createVariablesSet(doc, v.name, createMathNumber(doc, v.seed)));
+        const seeds = nativeVars.map(v =>
+            createVariablesSet(doc, v.name, v.fromVar ? createVariablesGet(doc, v.fromVar) : createMathNumber(doc, v.seed))
+        );
         initStatement.appendChild(chainStatements(doc, seeds));
         tradeDefinition.appendChild(initStatement);
     }
