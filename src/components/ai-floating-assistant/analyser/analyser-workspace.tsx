@@ -1156,7 +1156,7 @@ const DashboardSettings = ({ state }: { state: ScanState }) => {
 };
  
 const DashboardView = ({ state }: { state: ScanState }) => {
-    const blocked = state.scanning;
+    const blocked = state.scanning || !state.signed_in;
     return (
         <div className='da-flow' data-view='dashboard'>
             <span className='da-eyebrow'>{localize('ROOT INTELLIGENCE')}</span>
@@ -1195,6 +1195,14 @@ const DashboardView = ({ state }: { state: ScanState }) => {
             >
                 {localize('START ANALYSIS')}
             </button>
+ 
+            {!state.signed_in && (
+                <div className='da-banner' data-testid='signin-required'>
+                    {localize(
+                        'Sign in to your Deriv account to run the AI analysis. Analysis is only available to signed-in traders.'
+                    )}
+                </div>
+            )}
  
             {state.error && <div className='da-banner'>{state.error}</div>}
  
@@ -2993,10 +3001,17 @@ const ResetDashboard = ({ state }: { state: ScanState }) => {
                 className='da-primary'
                 data-testid='start-reset-analysis'
                 onClick={() => void resetAnalyser.startScan()}
-                disabled={reset.scanning || reset.executing}
+                disabled={reset.scanning || reset.executing || !reset.signed_in}
             >
                 {reset.executing ? localize('EXECUTING…') : localize('START ANALYSIS')}
             </button>
+            {!reset.signed_in && (
+                <div className='da-banner' data-testid='reset-signin-required'>
+                    {localize(
+                        'Sign in to your Deriv account to run the AI analysis. Analysis is only available to signed-in traders.'
+                    )}
+                </div>
+            )}
             {reset.error && (
                 <div className='da-banner' data-testid='reset-error'>
                     {reset.error}
@@ -3137,7 +3152,7 @@ const ResetResultsView = ({ reset, scan }: { reset: ResetState; scan: ScanState 
                     type='button'
                     className='da-ghost'
                     onClick={() => void resetAnalyser.startScan()}
-                    disabled={reset.scanning}
+                    disabled={reset.scanning || !reset.signed_in}
                     data-testid='reset-scan-again'
                 >
                     {localize('SCAN AGAIN')}
@@ -3312,7 +3327,7 @@ const ResetRunningView = ({ reset }: { reset: ResetState }) => {
                     type='button'
                     className='da-ghost'
                     onClick={() => void resetAnalyser.startScan()}
-                    disabled={reset.scanning}
+                    disabled={reset.scanning || !reset.signed_in}
                     data-testid='reset-scan-again'
                 >
                     {localize('SCAN AGAIN')}

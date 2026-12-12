@@ -503,6 +503,8 @@ export type ScanState = {
     bot: ScanBotState;
     demo: { loginid: string; currency: string; is_virtual: boolean } | null;
     balance: number | null;
+    /** Analysis requires a signed-in Deriv account; anonymous visitors may not run it. */
+    signed_in: boolean;
     /** Real connection, subscription and proposal state for the panel. */
     diagnostics: ScanDiagnostics;
 };
@@ -608,11 +610,24 @@ const digitApi = (): AnalyserApi | null => (api_base as unknown as { api?: Analy
 const accountInfo = (): Record<string, any> =>
     ((api_base as unknown as { account_info?: Record<string, any> }).account_info ?? {}) as Record<string, any>;
  
-type ClientLike = { loginid?: string; currency?: string; balance?: number | string; is_virtual?: boolean };
+type ClientLike = {
+    loginid?: string;
+    currency?: string;
+    balance?: number | string;
+    is_virtual?: boolean;
+    is_logged_in?: boolean;
+};
  
 /** The root store is authoritative; api_base.account_info omits is_virtual. */
 const rootClient = (): ClientLike =>
     ((window as unknown as { __rootStore?: { core?: { client?: ClientLike } } }).__rootStore?.core?.client ?? {});
+
+/** The analysis is a paid-account feature: it requires a signed-in Deriv account. */
+const isSignedIn = (): boolean => {
+    if ((api_base as unknown as { is_authorized?: unknown }).is_authorized === true) return true;
+    const client = rootClient();
+    return client.is_logged_in === true && Boolean(client.loginid);
+};
  
 const readAccount = () => {
     const info = accountInfo();
@@ -1607,6 +1622,7 @@ export class ScanAnalyserController {
                 ? { loginid: account.loginid, currency: account.currency, is_virtual: account.is_virtual }
                 : null,
             balance: account.balance,
+            signed_in: isSignedIn(),
             diagnostics: idleDiagnostics(),
         };
     }
@@ -1829,10 +1845,11 @@ export class ScanAnalyserController {
                 current.loginid === demo.loginid &&
                 current.currency === demo.currency &&
                 current.is_virtual === demo.is_virtual);
+        const signed_in = isSignedIn();
         // Live refreshes call this repeatedly; an unchanged account must not
         // re-render the panel, but a demo/live switch must be picked up.
-        if (unchanged && this.state.balance === account.balance) return;
-        this.set({ demo, balance: account.balance });
+        if (unchanged && this.state.balance === account.balance && this.state.signed_in === signed_in) return;
+        this.set({ demo, balance: account.balance, signed_in });
     }
  
     // ── scanning ────────────────────────────────────────────────────────
@@ -1871,6 +1888,11 @@ export class ScanAnalyserController {
         if (!api) {
             this.publishDataFailure(scan_family, 'No trading connection. Open the app and sign in first.');
             if (session_scan) this.failSession('No trading connection, so the session was stopped.');
+            return null;
+        }
+        if (!isSignedIn()) {
+            this.publishDataFailure(scan_family, 'Sign in to your Deriv account to run the AI analysis.');
+            if (session_scan) this.failSession('The account signed out, so the session was stopped.');
             return null;
         }
         const started_at = Date.now();
@@ -2549,6 +2571,9 @@ export class ScanAnalyserController {
         if (!api) return;
         this.feed.attach(api);
         this.refreshAccount();
+        // A signed-out visitor must not keep getting fresh analysis from the
+        // cached result that was produced while the account was connected.
+        if (!isSignedIn()) return;
  
         // A reconnected socket has no buffers, and a newly added market was
         // never hydrated. Both are restored from this connection's history

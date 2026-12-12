@@ -238,6 +238,8 @@ export type ResetState = {
     daily_pnl: number;
     error: string | null;
     account: ResetAccount | null;
+    /** Analysis requires a signed-in Deriv account; anonymous visitors may not run it. */
+    signed_in: boolean;
     streams: { markets: number; live: number } | null;
     architect: ResetArchitectState | null;
 };
@@ -264,7 +266,22 @@ type ProposeResponse = {
 
 const digitApi = (): AnalyserApi | null => (api_base as unknown as { api?: AnalyserApi }).api ?? null;
 
-type ClientLike = { loginid?: string; currency?: string; balance?: number | string; is_virtual?: boolean };
+type ClientLike = {
+    loginid?: string;
+    currency?: string;
+    balance?: number | string;
+    is_virtual?: boolean;
+    is_logged_in?: boolean;
+};
+
+/** The analysis is a paid-account feature: it requires a signed-in Deriv account. */
+const isSignedIn = (): boolean => {
+    if ((api_base as unknown as { is_authorized?: unknown }).is_authorized === true) return true;
+    const client =
+        ((window as unknown as { __rootStore?: { core?: { client?: ClientLike } } }).__rootStore?.core?.client ??
+            {}) as ClientLike;
+    return client.is_logged_in === true && Boolean(client.loginid);
+};
 
 const readAccount = (): ResetAccount => {
     const info = ((api_base as unknown as { account_info?: Record<string, any> }).account_info ?? {}) as Record<string, any>;
@@ -413,6 +430,7 @@ export class ResetAnalyserController {
         daily_pnl: loadDaily().pnl,
         error: null,
         account: null,
+        signed_in: isSignedIn(),
         streams: null,
         architect: null,
     };
@@ -478,6 +496,7 @@ export class ResetAnalyserController {
 
     refreshAccount() {
         const account = readAccount();
+        const signed_in = isSignedIn();
         const current = this.state.account;
         const unchanged =
             current &&
@@ -485,7 +504,7 @@ export class ResetAnalyserController {
             current.balance === account.balance &&
             current.currency === account.currency &&
             current.is_virtual === account.is_virtual;
-        if (!unchanged) this.set({ account });
+        if (!unchanged || this.state.signed_in !== signed_in) this.set({ account, signed_in });
     }
 
     private ensureMessageListener(api: AnalyserApi) {
@@ -763,6 +782,10 @@ export class ResetAnalyserController {
         const api = digitApi();
         if (!api) {
             this.set({ error: 'No trading connection. Open the app and sign in first.' });
+            return;
+        }
+        if (!isSignedIn()) {
+            this.set({ error: 'Sign in to your Deriv account to run the AI analysis.' });
             return;
         }
         const selected = [
