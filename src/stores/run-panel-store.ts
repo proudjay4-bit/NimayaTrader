@@ -413,7 +413,7 @@ export default class RunPanelStore {
         this.onCancelButtonClick = null;
         this.dialog_options = {
             title: localize('Import error'),
-            message: localize('This strategy is currently not compatible with Deriv Bot.'),
+            message: localize('This strategy is currently not compatible with NimayaTrader.'),
         };
         this.is_dialog_open = true;
     };

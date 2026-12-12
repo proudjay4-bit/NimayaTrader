@@ -1,4 +1,4 @@
-# Deriv Trading Bot
+# NimayaTrader
 
 A self-hosted, visual trading-bot builder on the Deriv WebSocket API. Drag-and-drop
 strategy building with Blockly, an interactive SmartCharts chart, automated strategy
@@ -12,7 +12,7 @@ execution, and dashboard/tutorials.
 ## Project structure
 
 ```text
-my-trading-bot/
+nimaya-trader/
 ├── public/                      # static assets (logos, icons, SmartCharts copies)
 ├── scripts/                     # brand-CSS generator, reset back-test helpers
 ├── src/

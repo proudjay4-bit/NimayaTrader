@@ -79,7 +79,7 @@
         "css_variable_prefix": "--brand"
     },
     "platform": {
-        "name": "Deriv Bot",
+        "name": "NimayaTrader",
         "i18n": {
             "default_language": "EN"
         },
@@ -109,7 +109,7 @@
                 "derivatives": "derivatives/"
             }
         },
-        "show_name": false,
+        "show_name": true,
         "logo_path": "/logo.svg"
     }
 }
