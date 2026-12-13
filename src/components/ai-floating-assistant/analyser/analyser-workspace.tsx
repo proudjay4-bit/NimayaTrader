@@ -26,6 +26,11 @@ import {
 } from '@/services/digit-analyser/logic';
 import { effectiveDuration } from '@/services/digit-analyser/risk';
 import {
+    PARITY_STRATEGY_LABELS,
+    type ParityEvidence,
+    type ParityStrategyId,
+} from '@/services/digit-analyser/even-odd';
+import {
     resetAnalyser,
     RESET_SCAN_STAGES,
     type ResetMarketScope,
@@ -674,7 +679,7 @@ const AnalysisMethodField = ({ state }: { state: ScanState }) => (
             >
                 <option value='ai'>{localize('AI analysis — live ensemble model')}</option>
                 <option value='logic'>{localize('AI logic analysis — rule engine')}</option>
-                <option value='parity'>{localize('MODE 2 — parity analysis (Even/Odd)')}</option>
+                <option value='parity'>{localize('MODE 2 — Even/Odd AI engine (3 strategies)')}</option>
                 <option value='matches'>{localize('MODE 3 — Matches gap / Differs pair')}</option>
                 <option value='over2'>{localize('MODE 4 — Over 2 (statistical / sequence)')}</option>
                 <option value='reset'>{localize('MODE 5 — Reset Call / Reset Put strategy')}</option>
@@ -917,13 +922,20 @@ const DigitTargets = ({ state }: { state: ScanState }) => {
     );
 };
  
+/** MODE 2 runs three independent Even/Odd strategies; any subset can be on. */
+const MODE2_STRATEGIES: { id: ParityStrategyId; hint: string }[] = [
+    { id: 'streak', hint: 'buy a developing streak while its history says it continues' },
+    { id: 'alternation', hint: 'fast hedge: buy the next parity while the market alternates' },
+    { id: 'reversal', hint: 'after four identical-parity ticks, buy the opposite group once' },
+];
+
 /** MODE 2 pins the scan to the Even/Odd group contracts on every market. */
 const ParityTargets = () => (
     <section className='da-section da-targets' data-testid='parity-targets'>
         <span className='da-label'>{localize('PARITY TARGETS')}</span>
         <p className='da-note'>
             {localize(
-                'MODE 2 analyses the two Even/Odd group contracts on every market. The stronger side that clears the group rule becomes the signal.'
+                'MODE 2 analyses both Even/Odd group contracts on every market from the last 1,000 live ticks. The strongest strategy signal that clears its out-of-sample check becomes the trade.'
             )}
         </p>
         <ul className='da-targets__list'>
@@ -938,11 +950,173 @@ const ParityTargets = () => (
         </ul>
         <p className='da-note' data-testid='mode2-rule-note'>
             {localize(
-                'Rule: the Even or Odd group must hold at least 52% of the last 1000 ticks, 3 of 4 equal sub-windows must agree, and the last 200 ticks must stay on that side. The bot exits when the group falls below half of the last 200 ticks.'
+                'Three strategies share one analysis: streak formation (continuation from historical streak lengths, 3 of 5 same-parity digits above 10%, duration near the predicted streak end), alternation (next-parity frequency measured after the same transition, rechecked every tick), and four-digit reversal (four identical-parity ticks, one trade per four-tick window). Every rule must also clear a 200-tick unseen holdout before it validates.'
             )}
         </p>
     </section>
 );
+
+/** MODE 2 lets each strategy run independently; at least one stays on. */
+const Mode2Selection = ({ state }: { state: ScanState }) => {
+    const enabled: Record<ParityStrategyId, boolean> = {
+        streak: state.logic.parity_streak,
+        alternation: state.logic.parity_alternation,
+        reversal: state.logic.parity_reversal,
+    };
+    const on_count = MODE2_STRATEGIES.filter(item => enabled[item.id]).length;
+    return (
+        <section className='da-section' data-testid='mode2-selection'>
+            <span className='da-label'>{localize('MODE 2 STRATEGIES')}</span>
+            <p className='da-note'>
+                {localize(
+                    'The three strategies keep their own signal state and trade independently. Turn any of them off to scan with the rest; at least one strategy always stays on.'
+                )}
+            </p>
+            {MODE2_STRATEGIES.map(item => (
+                <label className='da-check' key={item.id} data-testid={`mode2-toggle-${item.id}`}>
+                    <input
+                        type='checkbox'
+                        checked={enabled[item.id]}
+                        disabled={state.scanning || (enabled[item.id] && on_count === 1)}
+                        onChange={event => scanAnalyser.setMode2Strategy(item.id, event.target.checked)}
+                    />
+                    {localize(PARITY_STRATEGY_LABELS[item.id])} — {localize(item.hint)}
+                </label>
+            ))}
+        </section>
+    );
+};
+
+/** MODE 2 live dashboard: the shared 1,000-tick analysis and every strategy state. */
+const ParityDashboard = ({
+    evidence,
+    contract,
+    state,
+}: {
+    evidence: ParityEvidence;
+    contract: ScanCandidate['contract'];
+    state: ScanState;
+}) => {
+    const sideLabel = (side: 'even' | 'odd' | null): string =>
+        side === null ? '—' : localize(side === 'even' ? 'EVEN' : 'ODD');
+    const bot = state.bot;
+    const execution =
+        bot.status === 'idle' ? localize('Not running') : `${bot.status.toUpperCase()} · ${bot.phase}`;
+    return (
+        <section className='da-section' data-testid='parity-dashboard'>
+            <div className='da-meta'>
+                <span className='da-label'>{localize('EVEN / ODD ENGINE')}</span>
+                <span>
+                    {evidence.window} {localize('ticks')} · {localize('live Deriv history')}
+                </span>
+            </div>
+            <div className='da-metrics'>
+                <Metric
+                    label={localize('EVEN TOTAL')}
+                    value={pct(evidence.even_share)}
+                    hint={`${evidence.even_count} / ${evidence.window} · 0, 2, 4, 6, 8`}
+                />
+                <Metric
+                    label={localize('ODD TOTAL')}
+                    value={pct(evidence.odd_share)}
+                    hint={`${evidence.odd_count} / ${evidence.window} · 1, 3, 5, 7, 9`}
+                />
+                <Metric
+                    label={localize('CURRENT STREAK')}
+                    value={`${evidence.streak.length} × ${sideLabel(evidence.streak.parity)}`}
+                    hint={`${localize('longest')} ${evidence.streak.max_even} ${localize('even')} · ${
+                        evidence.streak.max_odd
+                    } ${localize('odd')}`}
+                />
+                <Metric
+                    label={localize('ALTERNATION')}
+                    value={
+                        evidence.alternation.active
+                            ? localize('FAST MODE ACTIVE')
+                            : `${(evidence.alternation.recent_rate * 100).toFixed(2)}% ${localize('switch rate')}`
+                    }
+                    hint={`${evidence.alternation.switches} ${localize('switches')} · ${evidence.alternation.holds} ${localize(
+                        'holds'
+                    )} · ${localize('next switch')} ${pct(evidence.alternation.conditional)}`}
+                />
+            </div>
+            <div className='da-metrics'>
+                <Metric
+                    label={localize('PREDICTED NEXT PARITY')}
+                    value={sideLabel(evidence.prediction.next_parity)}
+                    hint={evidence.prediction.note}
+                />
+                <Metric
+                    label={localize('STREAK OUTLOOK')}
+                    value={`${pct(evidence.streak.continuation)} ${localize('continue')}`}
+                    hint={`${localize('historical runs')} ${evidence.streak.samples} · ${localize(
+                        'predicted end in'
+                    )} ~${evidence.streak.expected_remaining} ${localize('ticks')}`}
+                />
+                <Metric
+                    label={localize('REVERSAL OUTLOOK')}
+                    value={evidence.four_run === null ? localize('No four-run') : sideLabel(evidence.four_run)}
+                    hint={
+                        evidence.last_four.length
+                            ? `${localize('last four')}: ${evidence.last_four.join(', ')} · ${evidence.out_of_sample.reversal.note}`
+                            : localize('waiting for four ticks')
+                    }
+                />
+                <Metric
+                    label={localize('ACTIVE STRATEGY')}
+                    value={evidence.label}
+                    hint={`${localize('signal')} ${pct(evidence.confidence)} · ${localize('duration')} ${
+                        evidence.duration
+                    } ${localize('ticks')}`}
+                />
+            </div>
+            <div className='da-metrics'>
+                <Metric label={localize('CONTRACT TYPE')} value={contract} hint={localize('group contract · no barrier digit')} />
+                <Metric
+                    label={localize('EXECUTION STATUS')}
+                    value={execution}
+                    hint={`${bot.completed} ${localize('settled')} · ${bot.wins}W ${bot.losses}L · ${localize('net')} ${money(
+                        bot.net
+                    )}`}
+                />
+                <Metric
+                    label={localize('OUT-OF-SAMPLE')}
+                    value={
+                        evidence.out_of_sample.streak.rate === null
+                            ? '—'
+                            : pct(evidence.out_of_sample.streak.rate)
+                    }
+                    hint={evidence.out_of_sample.streak.note}
+                />
+            </div>
+            <p className='da-note' data-testid='parity-digit-shares'>
+                {evidence.digit_shares.map(row => `${row.digit}: ${pct(row.share)}`).join(' · ')}
+            </p>
+            <ul className='da-list' data-testid='parity-strategies'>
+                {evidence.strategies.map(strategy => (
+                    <li key={strategy.id} data-testid={`parity-strategy-${strategy.id}`}>
+                        <strong>{localize(strategy.label)}</strong>
+                        {' — '}
+                        {!strategy.enabled
+                            ? localize('switched off')
+                            : strategy.active
+                              ? `${localize('ACTIVE on')} ${sideLabel(strategy.side)} · ${localize('confidence')} ${pct(
+                                    strategy.confidence
+                                )}${strategy.validated ? ` · ${localize('validated out of sample')}` : ''}`
+                              : localize('waiting')}
+                        {' · '}
+                        {strategy.note}
+                    </li>
+                ))}
+            </ul>
+            <p className='da-note'>
+                {localize(
+                    'Open contracts and settled results appear in the run monitor. A streak ending or an alternation is never treated as proof that the opposite parity is due; only the measured, out-of-sample-confirmed history can validate a trade.'
+                )}
+            </p>
+        </section>
+    );
+};
 
 /** MODE 3 lets either of its two strategies run alone or both together. */
 const Mode3Selection = ({ state }: { state: ScanState }) => {
@@ -1179,7 +1353,10 @@ const DashboardView = ({ state }: { state: ScanState }) => {
             ) : over2Mode(state) ? (
                 <Over2Strategy state={state} />
             ) : parityMode(state) ? (
-                <ParityTargets />
+                <>
+                    <Mode2Selection state={state} />
+                    <ParityTargets />
+                </>
             ) : (
                 <DigitTargets state={state} />
             )}
@@ -1763,7 +1940,7 @@ const MODE_LABELS: Record<LogicCandidateEvidence['mode'], string> = {
     top_two: 'Top-two gap rule',
     matches_gap: 'Matches gap rule',
     differs_pairs: 'Differs pair rule',
-    parity: 'Even/Odd group rule',
+    parity: 'Even/Odd engine',
     over2: 'Over 2 strategy',
 };
  
@@ -1829,9 +2006,21 @@ const LogicEvidence = ({ evidence }: { evidence: LogicCandidateEvidence }) => {
                             hint={localize('no barrier digit · the group share is the signal')}
                         />
                         <Metric
-                            label={localize('ENTRY STATE')}
-                            value={localize('RULE HOLDS')}
-                            hint={localize('the bot trades while the group rule holds')}
+                            label={localize('STRATEGY')}
+                            value={evidence.parity?.label ?? '—'}
+                            hint={localize('each MODE 2 strategy is evaluated independently every tick')}
+                        />
+                        <Metric
+                            label={localize('PREDICTED NEXT')}
+                            value={evidence.parity?.prediction.next_parity ?? '—'}
+                            hint={evidence.parity?.prediction.note}
+                        />
+                        <Metric
+                            label={localize('SIGNAL CONFIDENCE')}
+                            value={pct(evidence.parity?.confidence ?? 0)}
+                            hint={`${localize('even')} ${pct(evidence.parity?.even_share ?? 0.5)} · ${localize('odd')} ${pct(
+                                evidence.parity?.odd_share ?? 0.5
+                            )}`}
                         />
                     </>
                 ) : evidence.mode === 'differs_pairs' ? (
@@ -2249,6 +2438,10 @@ const ResultsView = ({ state }: { state: ScanState }) => {
             <ExecutionActions state={state} />
  
             {best.logic && <LogicEvidence evidence={best.logic} />}
+
+            {parityMode(state) && best.logic?.parity && (
+                <ParityDashboard evidence={best.logic.parity} contract={best.contract} state={state} />
+            )}
 
             {matchesMode(state) && state.logic.differs_on && <DiffersLanesPanel state={state} />}
 

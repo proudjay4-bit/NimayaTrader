@@ -5,6 +5,7 @@ import { marketRefFromInfo, syncArchitectSignal } from './architect-sync';
 import { digitAnalyser, type AnalyserApi } from './controller';
 import { buildDecision, withReplayOutcome, type Decision } from './decision';
 import { extractLastDigit } from './digits';
+import type { ParityStrategyId } from './even-odd';
 import {
     assessMarketHistory,
     extractDigits,
@@ -172,7 +173,8 @@ export type FlowView = 'dashboard' | 'scanning' | 'results' | 'running';
  
 /**
  * AI analysis is the live ensemble model; logic analysis is the rule engine;
- * MODE 2 is the rule engine fixed to the Even/Odd parity group contracts;
+ * MODE 2 is the Even/Odd engine (streak formation, alternation and four-digit
+ * reversal over the last 1,000 ticks);
  * MODE 3 is the Matches gap rule on every market measured to tick fast enough;
  * MODE 4 is the two Over 2 strategies (statistical and sequence);
  * MODE 5 is the independent Reset Call / Reset Put trend strategy, run by its
@@ -412,6 +414,8 @@ export type BotSignal = {
     entry_digit: number | null;
     /** MODE 4 Over 2 strategy the bot was built with; null outside MODE 4. */
     over2_mode: Over2LaneId | null;
+    /** MODE 2 Even/Odd strategy this signal came from; null outside MODE 2. */
+    parity_strategy: ParityStrategyId | null;
     /** Contract duration the bot builds with, in ticks. */
     duration_ticks: number;
     probability: number;
@@ -576,8 +580,14 @@ const decisionFor = (result: ScanResult, best: ScanCandidate | null): Decision =
 };
 
 /** Identity of a signal regardless of when it was analysed. */
-const signalKeyOf = (candidate: Pick<ScanCandidate, 'symbol' | 'contract' | 'target'>): string =>
-    `${candidate.symbol}:${candidate.contract}:${candidate.target}`;
+const signalKeyOf = (candidate: Pick<ScanCandidate, 'symbol' | 'contract' | 'target' | 'logic'>): string => {
+    // A four-digit reversal belongs to one exact four-tick window: the window
+    // key lets a genuinely new four-run trade again while the same window can
+    // never be bought twice.
+    const window =
+        candidate.logic?.parity?.strategy === 'reversal' ? candidate.logic.parity.window_key ?? '' : '';
+    return `${candidate.symbol}:${candidate.contract}:${candidate.target}${window ? `:${window}` : ''}`;
+};
  
 const botSignalOf = (
     candidate: ScanCandidate,
@@ -594,6 +604,7 @@ const botSignalOf = (
     direction: signalDirection(candidate.contract, candidate.target),
     entry_digit: use_entry_digit ? candidate.entry_digit : null,
     over2_mode: candidate.logic?.mode === 'over2' ? candidate.logic.over2_lane?.id ?? null : null,
+    parity_strategy: candidate.logic?.mode === 'parity' ? candidate.logic.parity?.strategy ?? null : null,
     duration_ticks,
     probability: candidate.probability,
     probability_low: candidate.probability_low,
@@ -1789,6 +1800,32 @@ export class ScanAnalyserController {
         this.set({ logic: next, last_decision: null, error: null });
     }
  
+    /**
+     * MODE 2 runs three independent strategies; any subset may be enabled but
+     * turning the last one off is ignored so the mode always scans.
+     */
+    setMode2Strategy(strategy: ParityStrategyId, on: boolean) {
+        if (this.state.scanning) return;
+        const logic = this.state.logic;
+        const key =
+            strategy === 'streak'
+                ? 'parity_streak'
+                : strategy === 'alternation'
+                  ? 'parity_alternation'
+                  : 'parity_reversal';
+        if (!on) {
+            const others =
+                (strategy !== 'streak' && logic.parity_streak) ||
+                (strategy !== 'alternation' && logic.parity_alternation) ||
+                (strategy !== 'reversal' && logic.parity_reversal);
+            if (!others) return;
+        }
+        if (logic[key] === on) return;
+        const next = sanitizeLogicSettings({ ...logic, [key]: on });
+        saveLogic(next);
+        this.set({ logic: next, last_decision: null, error: null });
+    }
+
     /** MODE 4 runs one chosen Over 2 mode, or both together. */
     setOver2Selection(selection: Over2Selection) {
         if (this.state.scanning) return;
@@ -3372,6 +3409,19 @@ export class ScanAnalyserController {
                 // Logic sessions scan their entry once per segment, then trade
                 // the remaining runs before the rescan rebuilds the bot.
                 entry_scan: session.method === 'logic' ? 'once' : 'each_trade',
+                // MODE 2 records which of the three strategies produced the bot.
+                evidence:
+                    session.method === 'parity' && refreshed.logic?.parity
+                        ? `MODE 2 Even/Odd engine — ${refreshed.logic.parity.label}: ${refreshed.label} on ${
+                              market_ref.display
+                          }. ${refreshed.logic.parity.prediction.note} Even ${(
+                              refreshed.logic.parity.even_share * 100
+                          ).toFixed(2)}% / Odd ${(refreshed.logic.parity.odd_share * 100).toFixed(2)}% over the last ${
+                              refreshed.logic.parity.window
+                          } ticks; signal confidence ${(refreshed.logic.parity.confidence * 100).toFixed(
+                              1
+                          )}%; historical ${refreshed.logic.parity.out_of_sample.streak.note}`
+                        : undefined,
                 autorun: true,
                 may_stop_running: false,
             });
@@ -3873,6 +3923,7 @@ export class ScanAnalyserController {
                     differs_pair: session.method === 'matches',
                     over2_mode: session.method === 'over2' ? session.signal.over2_mode : null,
                     entry_digit: session.signal.entry_digit,
+                    parity_strategy: session.method === 'parity' ? session.signal.parity_strategy : null,
                 });
                 if (exit.exit) {
                     // A rescan is already rotating to a fresh market; do not end

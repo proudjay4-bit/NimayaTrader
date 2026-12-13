@@ -3,6 +3,7 @@ import { buildEnsemble, ENSEMBLE_HISTORY_LIMIT, probabilityInterval, type Ensemb
 import { analyseReversion } from './mean-reversion';
 import { proportionTest } from './stat-engine';
 import { CONTRACT_LABELS, type DigitContract } from './types';
+import { evenOddCandidates, evenOddExit, type ParityEvidence, type ParityStrategyId } from './even-odd';
 import {
     barrierTargets,
     hasTargets,
@@ -78,6 +79,12 @@ export type LogicSettings = {
     over2_mode_one: boolean;
     /** MODE 4 runs strategy 2 (sequence confirmation); at least one lane stays on. */
     over2_mode_two: boolean;
+    /** MODE 2 runs the streak-formation strategy; at least one strategy stays on. */
+    parity_streak: boolean;
+    /** MODE 2 runs the alternation (fast hedge) strategy; at least one stays on. */
+    parity_alternation: boolean;
+    /** MODE 2 runs the four-digit reversal strategy; at least one stays on. */
+    parity_reversal: boolean;
     /** Digits the user restricted the Matches / Differs analysis to; empty means every digit. */
     digits: { DIGITMATCH: number[]; DIGITDIFF: number[] };
 };
@@ -90,6 +97,9 @@ export const DEFAULT_LOGIC: LogicSettings = {
     differs_on: true,
     over2_mode_one: true,
     over2_mode_two: true,
+    parity_streak: true,
+    parity_alternation: true,
+    parity_reversal: true,
     digits: { DIGITMATCH: [], DIGITDIFF: [] },
 };
  
@@ -166,6 +176,8 @@ export type LogicCandidateEvidence = {
     differs_lane?: DiffersLaneState;
     /** MODE 4 Over 2 lane state this candidate was built from. */
     over2_lane?: Over2LaneState;
+    /** MODE 2 Even/Odd strategy state this candidate was built from. */
+    parity?: ParityEvidence;
 };
  
 export type OverUnderSpec = {
@@ -1542,109 +1554,21 @@ export type LogicMarketResult = {
 };
  
 /**
- * Even/Odd rule. The group share over the full window picks the side; the last
- * LOGIC_MOMENTUM_WINDOW ticks and four equal sub-windows must agree before the
- * rule validates, so a group whose old majority is already fading never
- * produces a validated signal. Both sides always yield a candidate (the weaker
- * one as an evidence-only tier) so a pinned scan is never left empty.
+ * MODE 2 delegates to the Even/Odd engine: one shared 1,000-tick analysis and
+ * three independent strategies (streak formation, alternation and four-digit
+ * reversal). Each strategy emits only the parity it measures; a side with no
+ * active strategy still yields an evidence-only candidate so a pinned scan is
+ * never left empty.
  */
-const parityCandidates = (sample: ScanSample, appearance: AppearanceStats[]): ScanCandidate[] => {
-    if (sample.digits.length < 40) return [];
-    const digits = sample.digits;
-    const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
-    const sample_window = digits.slice(-window);
-    const even_count = sample_window.filter(digit => digit % 2 === 0).length;
-    const p_even = (even_count + 10) / (window + 20);
-    const recent_digits = digits.slice(-LOGIC_MOMENTUM_WINDOW);
-    const recent_even = recent_digits.filter(digit => digit % 2 === 0).length;
-    const recent_even_share = recent_digits.length ? recent_even / recent_digits.length : 0.5;
-    const chunk_size = Math.floor(window / 4);
-    const chunks: boolean[] = [];
-    if (chunk_size >= 10) {
-        for (let index = 0; index < 4; index++) {
-            const chunk = sample_window.slice(index * chunk_size, (index + 1) * chunk_size);
-            chunks.push(chunk.filter(digit => digit % 2 === 0).length >= chunk.length / 2);
-        }
-    }
-    const shares = digitShares(digits, window);
-    const hottest = appearance.reduce((best, row) => (row.share > best.share ? row : best), appearance[0]);
-    const coldest = appearance.reduce((best, row) => (row.share < best.share ? row : best), appearance[0]);
-    const sides: { contract: 'DIGITEVEN' | 'DIGITODD'; probability: number; recent: number; agreement: number }[] = [
-        {
-            contract: 'DIGITEVEN',
-            probability: p_even,
-            recent: recent_even_share,
-            agreement: chunks.length ? chunks.filter(Boolean).length / chunks.length : 0.5,
-        },
-        {
-            contract: 'DIGITODD',
-            probability: 1 - p_even,
-            recent: 1 - recent_even_share,
-            agreement: chunks.length ? chunks.filter(item => !item).length / chunks.length : 0.5,
-        },
-    ];
-    const last_digit = digits[digits.length - 1];
-    return sides.map(side => {
-        const group = side.contract === 'DIGITEVEN' ? 'even' : 'odd';
-        const margin = side.probability - 0.5;
-        const validated = side.probability >= 0.52 && side.agreement >= 0.75 && side.recent >= 0.5;
-        const closeness = clamp01(margin / 0.05);
-        const reliability = clamp01(0.5 + margin * 3 + side.agreement * 0.2);
-        const stability = clamp01(0.5 + margin * 4 + side.agreement * 0.25);
-        const evidence: LogicCandidateEvidence = {
-            engine: 'logic',
-            mode: 'parity',
-            validated,
-            closeness,
-            window,
-            threshold: 0.52,
-            checks: [
-                `Digit percentages in ${sample.symbol} over the last ${window} ticks: ${describeDigitPercentages(shares)}.`,
-                `${group} group share: ${(side.probability * 100).toFixed(2)}% (fair share 50%).`,
-                `Last ${LOGIC_MOMENTUM_WINDOW} ticks: ${group} share ${(side.recent * 100).toFixed(2)}%; ${Math.round(
-                    side.agreement * 4
-                )} of 4 sub-windows agree.`,
-                ...(validated
-                    ? [`The ${group} group holds a majority that is stable across the window.`]
-                    : [
-                          `Rule not fully met: needs ≥52% share, 3 of 4 sub-windows and the recent ${LOGIC_MOMENTUM_WINDOW} ticks on the same side.`,
-                      ]),
-            ],
-            notes: [
-                `The hottest digit is ${hottest.digit} (${(hottest.share * 100).toFixed(2)}%) and the coldest is ${
-                    coldest.digit
-                } (${(coldest.share * 100).toFixed(2)}%).`,
-                `Parity is a group contract, so no individual digit gates the entry.`,
-            ],
-            least_digit: coldest.digit,
-            most_digits: mostDigits(shares),
-            entry: {
-                armed: true,
-                gate_digit: last_digit,
-                previous_digit: digits.length >= 2 ? digits[digits.length - 2] : null,
-                last_digit,
-                previous_share: null,
-                floor: 0.5,
-                touch: [],
-            },
-            exit_rule: `Stop trading ${sample.symbol} when the ${group} group falls below half of the last ${LOGIC_MOMENTUM_WINDOW} ticks.`,
-            appearance,
-        };
-        return makeCandidate(
-            sample,
-            side.contract,
-            null,
-            clamp01(side.probability),
-            reliability,
-            stability,
-            hottest.digit,
-            window,
-            evidence,
-            last_digit,
-            validated ? 'stable' : 'changing'
-        );
-    });
-};
+const parityCandidates = (sample: ScanSample, appearance: AppearanceStats[], settings: LogicSettings): ScanCandidate[] =>
+    evenOddCandidates(sample, {
+        streak: settings.parity_streak,
+        alternation: settings.parity_alternation,
+        reversal: settings.parity_reversal,
+    }).map(candidate => ({
+        ...candidate,
+        logic: candidate.logic ? { ...candidate.logic, appearance } : candidate.logic,
+    }));
 
 /**
  * One market, one logic pass. Each contract receives only the candidates its
@@ -1708,7 +1632,7 @@ export const evaluateLogicMarket = (
             }
         } else if (isGroupFamily(contract)) {
             by_family[contract].push(
-                ...parityCandidates(sample, appearance).filter(candidate => candidate.contract === contract)
+                ...parityCandidates(sample, appearance, settings).filter(candidate => candidate.contract === contract)
             );
         } else if (contract === 'DIGITDIFF') {
             by_family.DIGITDIFF.push(
@@ -1928,6 +1852,8 @@ export const logicExit = (
         differs_pair?: boolean;
         over2_mode?: Over2LaneId | null;
         entry_digit?: number | null;
+        /** MODE 2 strategy that opened the position; each one exits on its own rule. */
+        parity_strategy?: ParityStrategyId | null;
     } = {}
 ): LogicExit => {
     const shares = digitShares(digits, ENSEMBLE_HISTORY_LIMIT);
@@ -1938,6 +1864,10 @@ export const logicExit = (
         const check = over2EntryCheck(digits, options.over2_mode);
         if (!check.ok) return { exit: true, reason: check.reason, least, most };
         return { exit: false, reason: null, least, most };
+    }
+    if ((contract === 'DIGITEVEN' || contract === 'DIGITODD') && options.parity_strategy) {
+        const check = evenOddExit(digits, contract, options.parity_strategy);
+        return { exit: check.exit, reason: check.reason, least, most };
     }
     if (contract === 'DIGITEVEN' || contract === 'DIGITODD') {
         const recent = digits.slice(-LOGIC_MOMENTUM_WINDOW);
@@ -2036,6 +1966,9 @@ export const sanitizeLogicSettings = (value: unknown): LogicSettings => {
         differs_on: raw.differs_on !== false,
         over2_mode_one: raw.over2_mode_one !== false,
         over2_mode_two: raw.over2_mode_two !== false,
+        parity_streak: raw.parity_streak !== false,
+        parity_alternation: raw.parity_alternation !== false,
+        parity_reversal: raw.parity_reversal !== false,
         digits: { DIGITMATCH: clean(digits.DIGITMATCH), DIGITDIFF: clean(digits.DIGITDIFF) },
     };
 };
