@@ -1220,9 +1220,9 @@ const DiffersStrategy = () => (
     </section>
 );
 
-/** MODE 4: selects one Over 2 mode alone, or both together. */
+/** MODE 4: selects one Over 2 mode alone, or modes one and two together. */
 const Over2Strategy = ({ state }: { state: ScanState }) => {
-    const { over2_mode_one, over2_mode_two } = state.logic;
+    const { over2_mode_one, over2_mode_two, over2_mode_three, over2_three_runs } = state.logic;
     return (
         <section className='da-section da-targets' data-testid='over2-strategy'>
             <span className='da-label'>{localize('OVER 2 STRATEGIES')}</span>
@@ -1237,12 +1237,13 @@ const Over2Strategy = ({ state }: { state: ScanState }) => {
                 >
                     <option value='one'>{localize('Mode one only — statistical entry')}</option>
                     <option value='two'>{localize('Mode two only — sequence entry')}</option>
+                    <option value='three'>{localize('Mode three only — two-run sequential entry')}</option>
                     <option value='both'>{localize('Both modes — mode one and mode two')}</option>
                 </select>
             </label>
             <p className='da-note'>
                 {localize(
-                    'Select one Over 2 mode to analyse only that strategy, or choose Both modes to run them together. Each strategy reads its market’s own rolling 1000 ticks, recalculates on every tick and revalidates the statistics immediately before each purchase.'
+                    'Select one Over 2 mode to analyse only that strategy, or choose Both modes to run mode one and mode two together. Each strategy reads its market’s own rolling 1000 ticks, recalculates on every tick and revalidates the statistics immediately before each purchase.'
                 )}
             </p>
             <ul className='da-targets__list'>
@@ -1262,10 +1263,34 @@ const Over2Strategy = ({ state }: { state: ScanState }) => {
                         {OVER2_DURATION} {localize('tick')} · {OVER2_RUNS.M2} {localize('runs')}
                     </span>
                 </li>
+                <li className={clsx('da-target', { 'is-on': over2_mode_three })} data-testid='over2-mode-three-row'>
+                    <span className='da-check'>{localize('Mode three — two-run sequence')}</span>
+                    <span className='da-target__all'>
+                        {localize('at least two of 0, 1, 2 below')} {pct(OVER2_COLD_FLOOR)} · {localize('most and second most in 4–9')} ·{' '}
+                        {localize('two cold touches → first 5–9 buys')} ·{' '}
+                        {over2_three_runs === 2 ? localize('then 0/1 buys the follow-up') : localize('follow-up disabled')} ·{' '}
+                        {OVER2_DURATION} {localize('tick')} · {over2_three_runs} {over2_three_runs === 1 ? localize('run') : localize('runs')}
+                    </span>
+                </li>
             </ul>
+            {over2_mode_three && (
+                <label className='da-field'>
+                    <span className='da-label'>{localize('MODE THREE RUNS')}</span>
+                    <select
+                        value={over2_three_runs}
+                        onChange={event => scanAnalyser.setOver2ThreeRuns(Number(event.target.value))}
+                        disabled={state.scanning}
+                        aria-label={localize('Mode three run count')}
+                        data-testid='over2-three-runs'
+                    >
+                        <option value={2}>{localize('2 runs — first run then follow-up')}</option>
+                        <option value={1}>{localize('1 run — first only, follow-up disabled')}</option>
+                    </select>
+                </label>
+            )}
             <p className='da-note' data-testid='over2-rule-note'>
                 {localize(
-                    'Both strategies buy a one-tick Over 2 contract. Mode one activates when the two most appearing digits are both above 2 and at least two of 0, 1, 2 sit below 10%, then waits for the moving window to touch at least two of those cold digits. Mode two also needs the most appearing digit to be even, then waits for three consecutive upper ticks (0–4), at least one lower tick (5–9) and the immediate return to the upper category. A broken sequence resets and no trade fires early.'
+                    'All strategies buy a one-tick Over 2 contract. Mode one activates when the two most appearing digits are both above 2 and at least two of 0, 1, 2 sit below 10%, then waits for the moving window to touch at least two of those cold digits. Mode two also needs the most appearing digit to be even, then waits for three consecutive upper ticks (0–4), at least one lower tick (5–9) and the immediate return to the upper category. Mode three needs the most and second most digits in 4–9, buys on the first 5–9 digit after touches of two cold digits among 0, 1, 2, then buys the follow-up run on the next 0 or 1; set 1 run to trade the first run only. A broken sequence resets and no trade fires early.'
                 )}
             </p>
         </section>
@@ -1535,13 +1560,17 @@ const ExecutionActions = ({ state }: { state: ScanState }) => {
                             ) : null}
                         </>
                     ) : over2Mode(state) && best.logic?.over2_lane ? (
-                        best.logic.over2_lane.id === 'M2'
+                        best.logic.over2_lane.id === 'M3'
                             ? localize(
-                                  'MODE 4 · Over 2 mode two: the bot waits for 3+ upper ticks (0–4), a lower tick (5–9), then the first return to the upper category, and revalidates the 1000-tick statistics before every purchase.'
+                                  'MODE 4 · Over 2 mode three: after touches of two digits among 0, 1, 2, the bot buys on the first 5–9 digit, then buys the follow-up run on the next 0 or 1 (1 run disables it), revalidating the 1000-tick statistics before every purchase.'
                               )
-                            : localize(
-                                  'MODE 4 · Over 2 mode one: the bot waits until the moving window touches two distinct digits among 0, 1, 2, and revalidates the 1000-tick statistics before every purchase.'
-                              )
+                            : best.logic.over2_lane.id === 'M2'
+                              ? localize(
+                                    'MODE 4 · Over 2 mode two: the bot waits for 3+ upper ticks (0–4), a lower tick (5–9), then the first return to the upper category, and revalidates the 1000-tick statistics before every purchase.'
+                                )
+                              : localize(
+                                    'MODE 4 · Over 2 mode one: the bot waits until the moving window touches two distinct digits among 0, 1, 2, and revalidates the 1000-tick statistics before every purchase.'
+                                )
                     ) : (
                         localize('Entry digit off: the bot buys as soon as the signal is live, without waiting for a digit.')
                     )}
@@ -2052,7 +2081,7 @@ const LogicEvidence = ({ evidence }: { evidence: LogicCandidateEvidence }) => {
                             label={localize('OVER 2 MODE')}
                             value={evidence.over2_lane ? `${evidence.over2_lane.id} · ${evidence.over2_lane.label}` : '—'}
                             hint={localize(
-                                'most and second most digits must beat 2 · at least two of 0, 1, 2 below 10% · mode two also needs an even most digit'
+                                'most and second most digits must beat 2 · at least two of 0, 1, 2 below 10% · mode two also needs an even most digit · mode three needs both top digits in 4–9'
                             )}
                         />
                         <Metric
@@ -2073,15 +2102,21 @@ const LogicEvidence = ({ evidence }: { evidence: LogicCandidateEvidence }) => {
                             value={evidence.over2_lane?.entry_ready ? localize('SIGNAL READY') : localize('waiting')}
                             hint={
                                 evidence.over2_lane
-                                    ? evidence.over2_lane.id === 'M2'
-                                        ? `${localize('sequence')}: ${evidence.over2_lane.sequence.upper_run} ${localize(
-                                              'upper'
-                                          )} → ${evidence.over2_lane.sequence.lower_run} ${localize('lower')} → ${
-                                              evidence.over2_lane.sequence.return_from
-                                          } ${localize('prior upper')} · ${evidence.over2_lane.sequence.phase}`
-                                        : `${localize('cold touches in last')} ${OVER2_TOUCH_WINDOW}: ${
-                                              evidence.over2_lane.touched_cold.join(', ') || 'none'
-                                          } (${evidence.over2_lane.touched_cold.length}/2)`
+                                    ? evidence.over2_lane.id === 'M3'
+                                        ? `${localize('cold touches')}: ${evidence.over2_lane.three_sequence.cold_touches}${
+                                              evidence.over2_lane.three_sequence.touched.length
+                                                  ? ` (${evidence.over2_lane.three_sequence.touched.join(', ')})`
+                                                  : ''
+                                          } (need 2 → 5–9) · ${evidence.over2_lane.three_sequence.phase}`
+                                        : evidence.over2_lane.id === 'M2'
+                                          ? `${localize('sequence')}: ${evidence.over2_lane.sequence.upper_run} ${localize(
+                                                'upper'
+                                            )} → ${evidence.over2_lane.sequence.lower_run} ${localize('lower')} → ${
+                                                evidence.over2_lane.sequence.return_from
+                                            } ${localize('prior upper')} · ${evidence.over2_lane.sequence.phase}`
+                                          : `${localize('cold touches in last')} ${OVER2_TOUCH_WINDOW}: ${
+                                                evidence.over2_lane.touched_cold.join(', ') || 'none'
+                                            } (${evidence.over2_lane.touched_cold.length}/2)`
                                     : undefined
                             }
                         />
@@ -2279,7 +2314,11 @@ const Over2StatusPanel = ({ state }: { state: ScanState }) => {
     if (!best) return null;
     const digits = result?.samples[best.symbol]?.digits ?? [];
     const lanes = over2LaneStates(digits).filter(lane =>
-        lane.id === 'M1' ? state.logic.over2_mode_one : state.logic.over2_mode_two
+        lane.id === 'M1'
+            ? state.logic.over2_mode_one
+            : lane.id === 'M2'
+              ? state.logic.over2_mode_two
+              : state.logic.over2_mode_three
     );
     const bot = state.bot;
     const signal = bot.signal ?? null;
@@ -2312,13 +2351,19 @@ const Over2StatusPanel = ({ state }: { state: ScanState }) => {
                             <span>
                                 {localize('cold digits')}: {lane.cold_digits.join(', ') || 'none'} ({lane.cold_digits.length}/3)
                                 {' · '}
-                                {lane.id === 'M2'
-                                    ? `${localize('sequence')} ${lane.sequence.upper_run} ${localize('upper')} → ${lane.sequence.lower_run} ${localize(
-                                          'lower'
-                                      )} → ${lane.sequence.return_from} ${localize('prior upper')} (${lane.sequence.phase})`
-                                    : `${localize('touches in last')} ${OVER2_TOUCH_WINDOW} ${localize('ticks')}: ${
-                                          lane.touched_cold.join(', ') || 'none'
-                                      } (${lane.touched_cold.length}/2)`}
+                                {lane.id === 'M3'
+                                    ? `${localize('cold touches')} ${lane.three_sequence.cold_touches}${
+                                          lane.three_sequence.touched.length
+                                              ? ` (${lane.three_sequence.touched.join(', ')})`
+                                              : ''
+                                      } (need 2 → 5–9) · ${lane.three_sequence.phase}`
+                                    : lane.id === 'M2'
+                                      ? `${localize('sequence')} ${lane.sequence.upper_run} ${localize('upper')} → ${lane.sequence.lower_run} ${localize(
+                                            'lower'
+                                        )} → ${lane.sequence.return_from} ${localize('prior upper')} (${lane.sequence.phase})`
+                                      : `${localize('touches in last')} ${OVER2_TOUCH_WINDOW} ${localize('ticks')}: ${
+                                            lane.touched_cold.join(', ') || 'none'
+                                        } (${lane.touched_cold.length}/2)`}
                             </span>
                             <span>
                                 {localize('last digit')} {lane.last_digit ?? '—'} · {localize('entry')}{' '}
@@ -2327,8 +2372,11 @@ const Over2StatusPanel = ({ state }: { state: ScanState }) => {
                                     : lane.active
                                       ? trigger
                                       : localize('IDLE')}{' '}
-                                · {OVER2_DURATION} {localize('tick')} · {OVER2_RUNS[lane.id]}{' '}
-                                {lane.id === 'M1' ? localize('run') : localize('runs')}
+                                · {OVER2_DURATION} {localize('tick')} ·{' '}
+                                {lane.id === 'M3'
+                                    ? state.logic.over2_three_runs
+                                    : OVER2_RUNS[lane.id]}{' '}
+                                {lane.id === 'M2' ? localize('runs') : lane.id === 'M3' ? (state.logic.over2_three_runs === 1 ? localize('run') : localize('runs')) : localize('run')}
                             </span>
                         </li>
                     );

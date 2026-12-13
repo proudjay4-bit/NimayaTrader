@@ -98,12 +98,52 @@ describe('signal instruction fidelity', () => {
     it.each([
         ['M1', 'mode one'],
         ['M2', 'mode two'],
-    ] as const)('round-trips the Over 2 %s entry gate', (mode, phrase) => {
+    ] as const)('round-trips the %s entry gate', (mode, phrase) => {
         const input = signal({ contract: 'DIGITOVER', target: 2, label: 'Over 2', entry_digit: null, entry_over2: mode });
         const instruction = signalInstruction(input);
         expect(instruction).toContain(`entry gate Over 2 ${phrase}`);
         expect(instruction).toContain('scan each trade');
         expect(instructionMismatches(input, instruction)).toEqual([]);
+    });
+
+    it.each([
+        [2, 'runs 2'],
+        [1, 'runs 1'],
+    ] as const)('round-trips the mode three gate with %i run(s)', (runs, phrase) => {
+        const input = signal({
+            contract: 'DIGITOVER',
+            target: 2,
+            label: 'Over 2',
+            entry_digit: null,
+            entry_over2: 'M3',
+            entry_over2_runs: runs,
+        });
+        const instruction = signalInstruction(input);
+        expect(instruction).toContain(`entry gate Over 2 mode three, ${phrase}`);
+        expect(instruction).toContain('scan each trade');
+        expect(instructionMismatches(input, instruction)).toEqual([]);
+    });
+
+    it('reports a mode three run-plan mismatch', () => {
+        const input = signal({
+            contract: 'DIGITOVER',
+            target: 2,
+            label: 'Over 2',
+            entry_digit: null,
+            entry_over2: 'M3',
+            entry_over2_runs: 2,
+        });
+        const wrong = signalInstruction(
+            signal({
+                contract: 'DIGITOVER',
+                target: 2,
+                label: 'Over 2',
+                entry_digit: null,
+                entry_over2: 'M3',
+                entry_over2_runs: 1,
+            })
+        );
+        expect(instructionMismatches(input, wrong).join(' ')).toContain('Over 2 runs');
     });
 
     it('reports a missing Over 2 entry gate', () => {

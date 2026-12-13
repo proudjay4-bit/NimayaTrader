@@ -534,9 +534,13 @@ const OVER2_GATE_UPPER_RUN = 3;
 const OVER2_GATE_TOUCH = 5;
 
 interface Over2GateState {
-    mode: 'one' | 'two';
+    mode: 'one' | 'two' | 'three';
+    /** Mode three run plan this state was built for. */
+    runs: 1 | 2;
     /** Mode one: the current cold-touch window already bought; wait for it to clear. */
     latched: boolean;
+    /** Mode three: the follow-up run already executed for the first-run signal. */
+    followup_done: boolean;
 }
 
 const over2GateSessions = new WeakMap<object, { runs: number; blocks: Map<string, Over2GateState> }>();
@@ -558,7 +562,7 @@ async function over2GateDigits(engine: any): Promise<number[]> {
     return recentDigits(engine, OVER2_GATE_WINDOW);
 }
 
-function over2GateRead(digits: number[], mode: 'one' | 'two') {
+function over2GateRead(digits: number[], mode: 'one' | 'two' | 'three') {
     const window = Math.min(digits.length, OVER2_GATE_WINDOW);
     const counts = new Array(10).fill(0);
     for (const digit of digits.slice(-window)) counts[digit] += 1;
@@ -567,12 +571,14 @@ function over2GateRead(digits: number[], mode: 'one' | 'two') {
         .map((count, digit) => ({ digit, count }))
         .sort((a, b) => b.count - a.count || a.digit - b.digit);
     const cold = OVER2_GATE_COLD.filter(digit => share(digit) < OVER2_GATE_FLOOR);
+    // Mode three needs the top two digits in 4–9; modes one and two need > 2
+    // (and mode two an even most digit).
     const active =
         window >= 30 &&
         cold.length >= 2 &&
-        ranked[0].digit > 2 &&
-        ranked[1].digit > 2 &&
-        (mode === 'one' || ranked[0].digit % 2 === 0);
+        (mode === 'three'
+            ? ranked[0].digit >= 4 && ranked[1].digit >= 4
+            : ranked[0].digit > 2 && ranked[1].digit > 2 && (mode === 'one' || ranked[0].digit % 2 === 0));
     const touched = [...new Set(digits.slice(-OVER2_GATE_TOUCH).filter(digit => digit <= 2))].sort((a, b) => a - b);
     let index = digits.length - 1;
     let upper = 0;
@@ -592,25 +598,66 @@ function over2GateRead(digits: number[], mode: 'one' | 'two') {
     }
     // Fires only on the first upper tick after the lower confirmation.
     const sequenceReady = upper === 1 && lower >= 1 && base >= OVER2_GATE_UPPER_RUN;
-    return { window, share, cold, most: ranked[0].digit, second: ranked[1].digit, active, touched, sequenceReady, upper, lower, base };
+    // Mode three first run: two distinct cold touches among 0, 1, 2, then the
+    // first 5–9 digit, which must be the newest tick to fire.
+    let coldTouches = 0;
+    const coldTouched: number[] = [];
+    let firstReady = false;
+    for (let at = 0; at < digits.length; at++) {
+        const digit = digits[at];
+        firstReady = false;
+        if (coldTouches < 2) {
+            if (digit <= 2 && !coldTouched.includes(digit)) {
+                coldTouches += 1;
+                coldTouched.push(digit);
+            }
+            continue;
+        }
+        if (digit >= 5) {
+            firstReady = at === digits.length - 1;
+            coldTouches = 0;
+            coldTouched.length = 0;
+        }
+    }
+    const lastDigit = digits.length ? digits[digits.length - 1] : null;
+    const followupReady = lastDigit === 0 || lastDigit === 1;
+    return {
+        window,
+        share,
+        cold,
+        most: ranked[0].digit,
+        second: ranked[1].digit,
+        active,
+        touched,
+        sequenceReady,
+        upper,
+        lower,
+        base,
+        coldTouches,
+        coldTouched,
+        firstReady,
+        followupReady,
+    };
 }
 
 registerAiHandler('entry_over2', async (engine, params) => {
-    const mode: 'one' | 'two' = params.mode === 'two' ? 'two' : 'one';
+    const mode: 'one' | 'two' | 'three' =
+        params.mode === 'three' ? 'three' : params.mode === 'two' ? 'two' : 'one';
+    const runs: 1 | 2 = mode === 'three' && Number(params.runs) === 1 ? 1 : 2;
     const instance = scanInstance(params.blockId);
     const stateful = instance !== '' && engine && typeof engine === 'object';
     let state: Over2GateState | undefined;
     if (stateful) {
         const session = scanSession(over2GateSessions, engine);
         state = session.blocks.get(instance);
-        if (!state || state.mode !== mode) {
-            state = { mode, latched: false };
+        if (!state || state.mode !== mode || state.runs !== runs) {
+            state = { mode, runs, latched: false, followup_done: false };
             session.blocks.set(instance, state);
         }
     }
 
     const digits = await over2GateDigits(engine);
-    const label = mode === 'one' ? 'mode one' : 'mode two';
+    const label = mode === 'one' ? 'mode one' : mode === 'two' ? 'mode two' : 'mode three';
     if (digits.length < 30) {
         reportAnalysis(
             engine,
@@ -621,11 +668,28 @@ registerAiHandler('entry_over2', async (engine, params) => {
     }
 
     const read = over2GateRead(digits, mode);
+    const runsSoFar = finiteNumber(engine.sessionRuns);
+    const runsCount = Number.isFinite(runsSoFar) ? runsSoFar : 0;
     // Mode one buys on the touch; the latch holds until the moving window
     // clears so one touch event can never open back-to-back contracts.
     if (mode === 'one' && state?.latched && read.touched.length < 2) state.latched = false;
-    const trigger = mode === 'one' ? read.touched.length >= 2 && !state?.latched : read.sequenceReady;
-    if (mode === 'one' && trigger && state) state.latched = true;
+    let trigger = false;
+    if (mode === 'three') {
+        if (runsCount === 0) {
+            // First run: only the newest tick may complete the cold-touch → 5–9 sequence.
+            trigger = read.firstReady;
+        } else if (runs >= 2 && !state?.followup_done) {
+            // Second run: one 0 or 1 after the first purchase, never repeated.
+            trigger = read.followupReady;
+        }
+        if (trigger && state) {
+            if (runsCount === 0) state.followup_done = false;
+            else state.followup_done = true;
+        }
+    } else {
+        trigger = mode === 'one' ? read.touched.length >= 2 && !state?.latched : read.sequenceReady;
+        if (mode === 'one' && trigger && state) state.latched = true;
+    }
 
     const stats = `most ${read.most} (${(read.share(read.most) * 100).toFixed(2)}%), second ${read.second} (${(
         read.share(read.second) * 100
@@ -633,7 +697,11 @@ registerAiHandler('entry_over2', async (engine, params) => {
     const progress =
         mode === 'one'
             ? `cold touches in last ${OVER2_GATE_TOUCH} ticks: ${read.touched.join(', ') || 'none'} (${read.touched.length}/2)`
-            : `upper run ${read.upper}, lower run ${read.lower}, prior upper ${read.base} (need 3 upper → 1 lower → return)`;
+            : mode === 'two'
+              ? `upper run ${read.upper}, lower run ${read.lower}, prior upper ${read.base} (need 3 upper → 1 lower → return)`
+              : `cold touches ${read.coldTouches}${
+                    read.coldTouched.length ? ` (${read.coldTouched.join(', ')})` : ''
+                } (need 2 → 5–9), ${runsCount === 0 ? 'first run due on the next 5–9 digit' : runs >= 2 && !state?.followup_done ? 'second run due on 0 or 1' : 'waiting'} | runs ${runsCount}/${runs}`;
     reportAnalysis(
         engine,
         `entry_over2:${mode}:${instance}`,

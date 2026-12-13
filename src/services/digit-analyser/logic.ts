@@ -47,6 +47,7 @@ const momentumMargin = (share: number, sampleSize: number): number => {
  
 const DIGITS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 const clamp01 = (value: number): number => Math.max(0, Math.min(1, value));
+const clampRuns = (value: number): 1 | 2 => (value === 1 ? 1 : 2);
 /** 1 while a digit sits at or under the floor; fades to 0 one full floor above it. */
 const coldCloseness = (share: number): number =>
     share <= LOGIC_SHARE_FLOOR ? 1 : clamp01(1 - (share - LOGIC_SHARE_FLOOR) / LOGIC_SHARE_FLOOR);
@@ -79,6 +80,10 @@ export type LogicSettings = {
     over2_mode_one: boolean;
     /** MODE 4 runs strategy 2 (sequence confirmation); at least one lane stays on. */
     over2_mode_two: boolean;
+    /** MODE 4 runs strategy 3 (statistical entry with a two-run sequence). */
+    over2_mode_three: boolean;
+    /** MODE 4 strategy 3 trades the first run only (1) or first then follow-up (2). */
+    over2_three_runs: number;
     /** MODE 2 runs the streak-formation strategy; at least one strategy stays on. */
     parity_streak: boolean;
     /** MODE 2 runs the alternation (fast hedge) strategy; at least one stays on. */
@@ -97,6 +102,8 @@ export const DEFAULT_LOGIC: LogicSettings = {
     differs_on: true,
     over2_mode_one: true,
     over2_mode_two: true,
+    over2_mode_three: false,
+    over2_three_runs: 2,
     parity_streak: true,
     parity_alternation: true,
     parity_reversal: true,
@@ -1158,20 +1165,24 @@ const differsPairCandidates = (sample: ScanSample, appearance: AppearanceStats[]
     });
 };
 
-/** MODE 4 Over 2 lanes: mode one (statistical) and mode two (sequence). */
-export type Over2LaneId = 'M1' | 'M2';
+/** MODE 4 Over 2 lanes: mode one (statistical), mode two (sequence), mode three (two-run sequence). */
+export type Over2LaneId = 'M1' | 'M2' | 'M3';
 
-/** MODE 4 runs exactly one Over 2 mode, or both together. */
-export type Over2Selection = 'one' | 'two' | 'both';
+/** MODE 4 runs exactly one Over 2 mode alone, or mode one and mode two together. */
+export type Over2Selection = 'one' | 'two' | 'three' | 'both';
 
-export const over2SelectionOf = (settings: Pick<LogicSettings, 'over2_mode_one' | 'over2_mode_two'>): Over2Selection => {
+export const over2SelectionOf = (
+    settings: Pick<LogicSettings, 'over2_mode_one' | 'over2_mode_two' | 'over2_mode_three'>
+): Over2Selection => {
+    if (settings.over2_mode_three) return 'three';
     if (settings.over2_mode_one && settings.over2_mode_two) return 'both';
     return settings.over2_mode_two ? 'two' : 'one';
 };
 
-export const over2SelectionFlags = (selection: Over2Selection): { one: boolean; two: boolean } => ({
-    one: selection !== 'two',
-    two: selection !== 'one',
+export const over2SelectionFlags = (selection: Over2Selection): { one: boolean; two: boolean; three: boolean } => ({
+    one: selection === 'one' || selection === 'both',
+    two: selection === 'two' || selection === 'both',
+    three: selection === 'three',
 });
 
 export type Over2LaneSpec = {
@@ -1179,11 +1190,14 @@ export type Over2LaneSpec = {
     label: string;
     /** Mode two additionally requires an even most appearing digit. */
     even_most: boolean;
+    /** Lowest allowed appearance rank for the most and second most digits. */
+    top_floor: number;
 };
 
 export const OVER2_LANES: Over2LaneSpec[] = [
-    { id: 'M1', label: 'Mode one', even_most: false },
-    { id: 'M2', label: 'Mode two', even_most: true },
+    { id: 'M1', label: 'Mode one', even_most: false, top_floor: 3 },
+    { id: 'M2', label: 'Mode two', even_most: true, top_floor: 3 },
+    { id: 'M3', label: 'Mode three', even_most: false, top_floor: 4 },
 ];
 
 /** At least two of these digits must sit strictly below the floor. */
@@ -1198,8 +1212,8 @@ export const OVER2_UPPER_RUN = 3;
 export const OVER2_TOUCH_WINDOW = 5;
 /** Both lanes buy a one-tick Over 2 contract. */
 export const OVER2_DURATION = 1;
-/** Mode one runs one trade per segment, mode two runs three. */
-export const OVER2_RUNS: Record<Over2LaneId, number> = { M1: 1, M2: 3 };
+/** Mode one runs one trade per segment, mode two three, mode three two by default. */
+export const OVER2_RUNS: Record<Over2LaneId, number> = { M1: 1, M2: 3, M3: 2 };
 
 export type Over2Sequence = {
     /** Trailing run of upper-category digits (0–4), counted from the last tick. */
@@ -1211,6 +1225,21 @@ export type Over2Sequence = {
     phase: 'idle' | 'building' | 'lower confirmed' | 'returned';
     /** True only on the first upper tick that returns after 3 upper → ≥1 lower. */
     entry_ready: boolean;
+};
+
+/** Mode three's first-run sequence: two touches of 0/1/2, then a digit from 5–9. */
+export type Over2ThreeSequence = {
+    /** Cold touches accumulated since the last completed 5–9 entry. */
+    cold_touches: number;
+    /** The cold digits touched, in tick order. */
+    touched: number[];
+    /** True while the two cold touches are in and the next 5–9 tick will fire. */
+    armed: boolean;
+    /** True only when the newest tick is the 5–9 digit that completes the sequence. */
+    first_ready: boolean;
+    /** True when the newest tick is 0 or 1, the follow-up run's trigger. */
+    second_ready: boolean;
+    phase: 'waiting touches' | 'waiting upper digit' | 'upper digit due' | 'follow-up due';
 };
 
 export type Over2LaneState = {
@@ -1233,6 +1262,8 @@ export type Over2LaneState = {
     touch_ready: boolean;
     /** Mode two sequence state. */
     sequence: Over2Sequence;
+    /** Mode three sequence state. */
+    three_sequence: Over2ThreeSequence;
     entry_ready: boolean;
 };
 
@@ -1269,6 +1300,45 @@ const over2Sequence = (digits: number[]): Over2Sequence => {
     return { upper_run, lower_run, return_from, phase, entry_ready };
 };
 
+/**
+ * Mode three's first-run state machine, replayed over the window on every tick:
+ * two distinct touches among 0, 1, 2 arm the sequence, and the first 5–9 digit
+ * after them fires the entry. Digits 3 and 4 neither help nor reset the
+ * touches; a completed 5–9 entry resets the touches for the next cycle.
+ */
+const over2ThreeSequence = (digits: number[]): Over2ThreeSequence => {
+    let cold_touches = 0;
+    const touched: number[] = [];
+    let first_ready = false;
+    for (let index = 0; index < digits.length; index++) {
+        const digit = digits[index];
+        first_ready = false;
+        if (cold_touches < 2) {
+            if (digit <= 2 && !touched.includes(digit)) {
+                cold_touches += 1;
+                touched.push(digit);
+            }
+            continue;
+        }
+        if (digit >= 5) {
+            first_ready = index === digits.length - 1;
+            cold_touches = 0;
+            touched.length = 0;
+        }
+    }
+    const last = digits.length ? digits[digits.length - 1] : null;
+    const armed = cold_touches >= 2;
+    const second_ready = last === 0 || last === 1;
+    const phase: Over2ThreeSequence['phase'] = first_ready
+        ? 'upper digit due'
+        : armed
+          ? second_ready
+              ? 'follow-up due'
+              : 'waiting upper digit'
+          : 'waiting touches';
+    return { cold_touches, touched, armed, first_ready, second_ready, phase };
+};
+
 const over2LaneState = (digits: number[], lane: Over2LaneSpec): Over2LaneState => {
     const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
     const shares = digitShares(digits, window);
@@ -1278,12 +1348,16 @@ const over2LaneState = (digits: number[], lane: Over2LaneSpec): Over2LaneState =
     const recent = digits.slice(-OVER2_TOUCH_WINDOW);
     const touched_cold = [...new Set(recent.filter(digit => digit <= 2))].sort((a, b) => a - b);
     const sequence = over2Sequence(digits);
+    const three_sequence = over2ThreeSequence(digits);
     const active =
         window >= 30 &&
         cold_digits.length >= 2 &&
-        most.digit > 2 &&
-        second.digit > 2 &&
+        most.digit >= lane.top_floor &&
+        second.digit >= lane.top_floor &&
         (!lane.even_most || most.digit % 2 === 0);
+    const entry_ready =
+        active &&
+        (lane.id === 'M3' ? three_sequence.first_ready : lane.even_most ? sequence.entry_ready : touched_cold.length >= 2);
     return {
         id: lane.id,
         label: lane.label,
@@ -1300,7 +1374,8 @@ const over2LaneState = (digits: number[], lane: Over2LaneSpec): Over2LaneState =
         touched_cold,
         touch_ready: touched_cold.length >= 2,
         sequence,
-        entry_ready: active && (lane.even_most ? sequence.entry_ready : touched_cold.length >= 2),
+        three_sequence,
+        entry_ready,
     };
 };
 
@@ -1309,12 +1384,13 @@ export const over2LaneStates = (digits: number[]): Over2LaneState[] =>
     OVER2_LANES.map(lane => over2LaneState(digits, lane));
 
 /**
- * MODE 4: two independent Over 2 strategies. Both need at least two of the
- * digits 0, 1, 2 below 10% of the last 1000 ticks. Mode one enters when the
- * moving window touches two distinct cold digits; mode two waits for three
+ * MODE 4: independent Over 2 strategies. All need at least two of the digits
+ * 0, 1, 2 below 10% of the last 1000 ticks. Mode one enters when the moving
+ * window touches two distinct cold digits; mode two waits for three
  * consecutive upper ticks (0–4), one lower tick (5–9) and the first return to
- * the upper category. Each lane is emitted on every market so the panel can
- * report its own state; both buy a one-tick Over 2 contract.
+ * the upper category; mode three follows the two-run sequential entry. Each
+ * lane is emitted on every market so the panel can report its own state; all
+ * buy a one-tick Over 2 contract.
  */
 const over2Candidates = (
     sample: ScanSample,
@@ -1326,7 +1402,11 @@ const over2Candidates = (
     const window = Math.min(digits.length, ENSEMBLE_HISTORY_LIMIT);
     const shares = digitShares(digits, window);
     const selected = OVER2_LANES.filter(lane =>
-        lane.id === 'M1' ? settings.over2_mode_one : settings.over2_mode_two
+        lane.id === 'M1'
+            ? settings.over2_mode_one
+            : lane.id === 'M2'
+              ? settings.over2_mode_two
+              : settings.over2_mode_three
     );
     // At least one lane is enforced by the settings; guard the degenerate case.
     const lanes = selected.length ? selected : OVER2_LANES;
@@ -1341,8 +1421,8 @@ const over2Candidates = (
         const winning_share = 1 - (shares[0].share + shares[1].share + shares[2].share);
         const met = [
             state.cold_digits.length >= 2,
-            state.most > 2,
-            state.second > 2,
+            state.most >= lane.top_floor,
+            state.second >= lane.top_floor,
             !lane.even_most || state.most % 2 === 0,
         ].filter(Boolean).length;
         const closeness = state.active ? 1 : clamp01(met / 4);
@@ -1352,32 +1432,60 @@ const over2Candidates = (
         const floor_text = `Digits 0, 1, 2 below 10%: ${cold_text(state)} — ${state.cold_digits.length} of 3${
             state.cold_digits.length >= 2 ? '' : ' (at least 2 required)'
         }.`;
-        const activation = lane.even_most
-            ? `Mode two is active only when at least two of 0, 1, 2 are below 10%, the most appearing digit is even and the second most appearing digit is 3–9: ${
-                  state.active ? 'ACTIVE' : 'inactive'
-              }.`
-            : `Mode one is active only when at least two of 0, 1, 2 are below 10% and both the most and second most appearing digits are 3–9: ${
-                  state.active ? 'ACTIVE' : 'inactive'
-              }.`;
+        const activation =
+            lane.id === 'M3'
+                ? `Mode three is active only when at least two of 0, 1, 2 are below 10% and both the most and second most appearing digits are between 4 and 9: ${
+                      state.active ? 'ACTIVE' : 'inactive'
+                  }.`
+                : lane.even_most
+                  ? `Mode two is active only when at least two of 0, 1, 2 are below 10%, the most appearing digit is even and the second most appearing digit is 3–9: ${
+                        state.active ? 'ACTIVE' : 'inactive'
+                    }.`
+                  : `Mode one is active only when at least two of 0, 1, 2 are below 10% and both the most and second most appearing digits are 3–9: ${
+                        state.active ? 'ACTIVE' : 'inactive'
+                    }.`;
         const sequence = state.sequence;
         const sequence_text = `Upper category (0–4) run ${sequence.upper_run}, lower category (5–9) run ${sequence.lower_run}, earlier upper run ${sequence.return_from} — ${sequence.phase}${
             sequence.entry_ready ? ': first return detected' : ''
         }.`;
-        const entry_text = lane.even_most
-            ? `The bot buys Over 2 only on the first upper tick after at least three consecutive 0–4 ticks, then at least one 5–9 tick, then the return to 0–4. ${
-                  state.active
-                      ? state.entry_ready
-                          ? 'The entry sequence fires now; the statistics and sequence are revalidated immediately before purchase.'
-                          : 'Waiting for the sequence to complete.'
-                      : 'No trade while the statistics are inactive.'
-              }`
-            : `The bot buys Over 2 only when the moving last-digit window touches at least two distinct digits among 0, 1, 2. ${
-                  state.active
-                      ? state.touch_ready
-                          ? `Cold touches detected (${state.touched_cold.join(', ')}); the statistics and touch are revalidated immediately before purchase.`
-                          : 'Waiting for two distinct cold touches.'
-                      : 'No trade while the statistics are inactive.'
-              }`;
+        const three = state.three_sequence;
+        const three_text = `Cold touches among 0, 1, 2: ${three.cold_touches}${
+            three.touched.length ? ` (${three.touched.join(', ')})` : ''
+        } — ${three.phase}${
+            three.first_ready
+                ? ': first run due'
+                : three.phase === 'follow-up due'
+                  ? ': second run due'
+                  : ''
+        }.`;
+        const entry_text =
+            lane.id === 'M3'
+                ? `The bot runs a two-run cycle. First run: once the window touches at least two of 0, 1, 2, the first 5–9 digit triggers Over 2 immediately for one tick. Second run: only after that purchase, the next 0 or 1 triggers another Over 2 for one tick; the second run never repeats for the same first-run signal, and the cycle then restarts with the statistics revalidated. Configured runs: ${
+                      settings.over2_three_runs === 2
+                          ? 'first run then second run'
+                          : 'first run only — the second run is disabled'
+                  }. ${
+                      state.active
+                          ? state.entry_ready
+                              ? 'The entry trigger fires now; the statistics and the exact sequence are revalidated immediately before purchase.'
+                              : 'Waiting for the sequence to progress.'
+                          : 'No trade while the statistics are inactive.'
+                  }`
+                : lane.even_most
+                  ? `The bot buys Over 2 only on the first upper tick after at least three consecutive 0–4 ticks, then at least one 5–9 tick, then the return to 0–4. ${
+                        state.active
+                            ? state.entry_ready
+                                ? 'The entry sequence fires now; the statistics and sequence are revalidated immediately before purchase.'
+                                : 'Waiting for the sequence to complete.'
+                            : 'No trade while the statistics are inactive.'
+                    }`
+                  : `The bot buys Over 2 only when the moving last-digit window touches at least two distinct digits among 0, 1, 2. ${
+                        state.active
+                            ? state.touch_ready
+                                ? `Cold touches detected (${state.touched_cold.join(', ')}); the statistics and touch are revalidated immediately before purchase.`
+                                : 'Waiting for two distinct cold touches.'
+                            : 'No trade while the statistics are inactive.'
+                    }`;
         const evidence: LogicCandidateEvidence = {
             engine: 'logic',
             mode: 'over2',
@@ -1390,16 +1498,26 @@ const over2Candidates = (
                 floor_text,
                 stats_text,
                 activation,
-                lane.even_most ? sequence_text : `Cold touches in the last ${OVER2_TOUCH_WINDOW} ticks: ${
-                    state.touched_cold.length ? state.touched_cold.join(', ') : 'none'
-                }.`,
+                lane.id === 'M3'
+                    ? three_text
+                    : lane.even_most
+                      ? sequence_text
+                      : `Cold touches in the last ${OVER2_TOUCH_WINDOW} ticks: ${
+                            state.touched_cold.length ? state.touched_cold.join(', ') : 'none'
+                        }.`,
                 entry_text,
             ],
             notes: [
-                lane.even_most
-                    ? 'Mode two (sequence): two of 0, 1, 2 below 10%, most appearing digit even, second most appearing in 3–9; entry requires 3+ consecutive 0–4 ticks, then 1+ 5–9 tick, then the first return to 0–4.'
-                    : 'Mode one (statistical): two of 0, 1, 2 below 10%, most and second most appearing digits in 3–9; entry fires when the moving window touches two distinct cold digits.',
-                'Both strategies buy OVER 2 for one tick and read each market’s own rolling 1000 ticks; they never share data between markets.',
+                lane.id === 'M3'
+                    ? `Mode three (two-run sequence): two of 0, 1, 2 below 10%, most and second most appearing digits in 4–9; first run fires on the first 5–9 digit after two cold touches (0, 1, 2), second run fires on the next 0 or 1 after the first purchase. ${
+                          settings.over2_three_runs === 2
+                              ? 'Configured for two runs.'
+                              : 'Configured for one run; the second run is fully disabled.'
+                      }`
+                    : lane.even_most
+                      ? 'Mode two (sequence): two of 0, 1, 2 below 10%, most appearing digit even, second most appearing in 3–9; entry requires 3+ consecutive 0–4 ticks, then 1+ 5–9 tick, then the first return to 0–4.'
+                      : 'Mode one (statistical): two of 0, 1, 2 below 10%, most and second most appearing digits in 3–9; entry fires when the moving window touches two distinct cold digits.',
+                'All Over 2 strategies buy OVER 2 for one tick and read each market’s own rolling 1000 ticks; they never share data between markets.',
                 'The bot revalidates the statistics and the exact entry trigger immediately before every purchase and never overlaps trades.',
             ],
             least_digit: leastDigit(shares),
@@ -1430,7 +1548,11 @@ const over2Candidates = (
             state.last_digit ?? state.most,
             state.active ? 'stable' : 'changing'
         );
-        return { ...candidate, suggested_duration: OVER2_DURATION, suggested_runs: OVER2_RUNS[lane.id] };
+        return {
+            ...candidate,
+            suggested_duration: OVER2_DURATION,
+            suggested_runs: lane.id === 'M3' ? clampRuns(settings.over2_three_runs) : OVER2_RUNS[lane.id],
+        };
     });
 };
 
@@ -1828,13 +1950,16 @@ export const over2EntryCheck = (digits: number[], lane_id: Over2LaneId | null | 
     const floor = state.cold_digits.length
         ? state.cold_digits.map(digit => `${digit} ${(state.low_shares[digit] * 100).toFixed(2)}%`).join(', ')
         : 'none';
+    const parity_note = lane.even_most && state.most % 2 === 1 ? '; the most appearing digit is odd' : '';
+    const floor_note =
+        lane.id === 'M3' && (state.most < 4 || state.second < 4)
+            ? '; mode three requires the most and second most appearing digits to be 4–9'
+            : '';
     return {
         ok: false,
         reason: `Over 2 ${lane.label.toLowerCase()} is inactive: ${state.cold_digits.length} of digits 0, 1, 2 are below 10% (${floor}), most appearing ${state.most} (${(
             state.most_share * 100
-        ).toFixed(2)}%), second ${state.second} (${(state.second_share * 100).toFixed(2)}%)${
-            lane.even_most && state.most % 2 === 1 ? '; the most appearing digit is odd' : ''
-        }.`,
+        ).toFixed(2)}%), second ${state.second} (${(state.second_share * 100).toFixed(2)}%)${parity_note}${floor_note}.`,
     };
 };
 
@@ -1966,6 +2091,8 @@ export const sanitizeLogicSettings = (value: unknown): LogicSettings => {
         differs_on: raw.differs_on !== false,
         over2_mode_one: raw.over2_mode_one !== false,
         over2_mode_two: raw.over2_mode_two !== false,
+        over2_mode_three: raw.over2_mode_three === true,
+        over2_three_runs: raw.over2_three_runs === 1 ? 1 : 2,
         parity_streak: raw.parity_streak !== false,
         parity_alternation: raw.parity_alternation !== false,
         parity_reversal: raw.parity_reversal !== false,

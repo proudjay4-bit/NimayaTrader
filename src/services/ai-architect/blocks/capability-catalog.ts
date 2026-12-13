@@ -378,21 +378,30 @@ export const CAPABILITY_CATALOG: CapabilityDef[] = [
         slug: 'entry_over2',
         displayName: 'Entry Point Over 2 Gate',
         description:
-            'Waits for the Over 2 strategy trigger (cold-digit touch for mode one, upper-lower-return sequence for mode two) while revalidating the last 1000 ticks before every trade.',
+            'Waits for the Over 2 strategy trigger (cold-digit touch for mode one, upper-lower-return sequence for mode two, two touches then the first 5–9 digit with an optional 0/1 follow-up for mode three) while revalidating the last 1000 ticks before every trade.',
         handler: 'entry_over2',
         placement: 'entry_gate',
         patterns: [
-            /\bentry\s*gate\s*(?:for\s*)?over\s*2\s*(?:mode|strategy)\s*(?:one|two|1|2|first|second)\b/i,
-            /\bover\s*2\s*(?:entry\s*)?(?:mode|strategy)\s*(?:one|two|1|2|first|second)\b/i,
+            /\bentry\s*gate\s*(?:for\s*)?over\s*2\s*(?:mode|strategy)\s*(?:one|two|three|1|2|3|first|second|third)\b/i,
+            /\bover\s*2\s*(?:entry\s*)?(?:mode|strategy)\s*(?:one|two|three|1|2|3|first|second|third)\b/i,
         ],
-        extractParams: text => ({
+        extractParams: text => {
             // Read the mode word only, so the "Over 2" barrier never reads as mode two.
-            mode: /\b(?:mode|strategy)\s+(?:two|2|second)\b/i.test(text) ? 'two' : 'one',
-        }),
+            const mode = /\b(?:mode|strategy)\s+(?:three|3|third)\b/i.test(text)
+                ? 'three'
+                : /\b(?:mode|strategy)\s+(?:two|2|second)\b/i.test(text)
+                  ? 'two'
+                  : 'one';
+            return {
+                mode,
+                runs: mode === 'three' ? (/\bruns?\s+1\b/i.test(text) ? 1 : 2) : 2,
+            };
+        },
         buildSpec(params) {
-            const mode = params.mode === 'two' ? 'two' : 'one';
+            const mode = params.mode === 'three' ? 'three' : params.mode === 'two' ? 'two' : 'one';
+            const runs = Number(params.runs) === 1 ? '1' : '2';
             return spec(this, {
-                message0: 'Over 2 entry gate: %1 — scan each trade',
+                message0: 'Over 2 entry gate: %1, %2 — scan each trade',
                 args0: [
                     {
                         type: 'field_dropdown',
@@ -400,12 +409,21 @@ export const CAPABILITY_CATALOG: CapabilityDef[] = [
                         options: [
                             ['mode one', 'one'],
                             ['mode two', 'two'],
+                            ['mode three', 'three'],
+                        ],
+                    },
+                    {
+                        type: 'field_dropdown',
+                        name: 'RUNS',
+                        options: [
+                            ['1 run', '1'],
+                            ['2 runs', '2'],
                         ],
                     },
                 ],
                 output: 'Boolean',
-                paramMap: { mode: { field: 'MODE' } },
-                defaults: { MODE: mode },
+                paramMap: { mode: { field: 'MODE' }, runs: { field: 'RUNS', numeric: true } },
+                defaults: { MODE: mode, RUNS: runs },
             });
         },
     },

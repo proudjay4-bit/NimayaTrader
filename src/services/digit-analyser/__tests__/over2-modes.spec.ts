@@ -36,7 +36,7 @@ const withTail = (counts: number[], tail: number[]): number[] => {
 };
 
 const laneStates = (digits: number[]) =>
-    Object.fromEntries(over2LaneStates(digits).map(lane => [lane.id, lane])) as Record<'M1' | 'M2', ReturnType<typeof over2LaneStates>[number]>;
+    Object.fromEntries(over2LaneStates(digits).map(lane => [lane.id, lane])) as Record<'M1' | 'M2' | 'M3', ReturnType<typeof over2LaneStates>[number]>;
 
 describe('MODE 4 Over 2 statistics', () => {
     it('activates both lanes when the stats hold and the most digit is even', () => {
@@ -128,6 +128,67 @@ describe('MODE 4 Over 2 triggers', () => {
     });
 });
 
+describe('MODE 4 mode three statistics', () => {
+    it('activates when the top two digits are 4–9 and two cold digits stay below 10%', () => {
+        const lanes = laneStates(countsToDigits(baseCounts()));
+        expect(lanes.M3.most).toBe(8);
+        expect(lanes.M3.second).toBe(7);
+        expect(lanes.M3.active).toBe(true);
+    });
+
+    it('stays inactive when either of the top two digits is below 4', () => {
+        // Most 3 (40%), second 1 (20%): the top two digits are not 4–9.
+        const counts = [80, 200, 80, 400, 120, 120, 0, 0, 0, 0];
+        const lanes = laneStates(countsToDigits(counts));
+        expect(lanes.M3.most).toBe(3);
+        expect(lanes.M3.second).toBe(1);
+        expect(lanes.M3.active).toBe(false);
+        expect(lanes.M3.entry_ready).toBe(false);
+    });
+});
+
+describe('MODE 4 mode three two-run sequence', () => {
+    it('arms after two distinct cold touches and fires on the first 5–9 digit', () => {
+        const ready = laneStates(withTail(baseCounts(), [3, 4, 0, 1, 7]));
+        // The fired cycle resets, so the completed touches are no longer held.
+        expect(ready.M3.three_sequence.touched).toEqual([]);
+        expect(ready.M3.three_sequence.cold_touches).toBe(0);
+        expect(ready.M3.three_sequence.first_ready).toBe(true);
+        expect(ready.M3.three_sequence.phase).toBe('upper digit due');
+        expect(ready.M3.active).toBe(true);
+        expect(ready.M3.entry_ready).toBe(true);
+    });
+
+    it('never repeats the first run for the same cold-touch window', () => {
+        const fired = laneStates(withTail(baseCounts(), [0, 1, 7, 8]));
+        expect(fired.M3.three_sequence.cold_touches).toBe(0);
+        expect(fired.M3.three_sequence.first_ready).toBe(false);
+        expect(fired.M3.entry_ready).toBe(false);
+    });
+
+    it('waits after the touches until a 5–9 digit arrives', () => {
+        const waiting = laneStates(withTail(baseCounts(), [0, 1, 3, 4]));
+        expect(waiting.M3.three_sequence.cold_touches).toBe(2);
+        expect(waiting.M3.three_sequence.armed).toBe(true);
+        expect(waiting.M3.three_sequence.phase).toBe('waiting upper digit');
+        expect(waiting.M3.entry_ready).toBe(false);
+    });
+
+    it('requires two distinct cold digits, not the same digit twice', () => {
+        const repeated = laneStates(withTail(baseCounts(), [0, 0, 0, 5]));
+        expect(repeated.M3.three_sequence.cold_touches).toBe(1);
+        expect(repeated.M3.three_sequence.first_ready).toBe(false);
+    });
+
+    it('flags the follow-up 0/1 only once the two touches are armed', () => {
+        const followup = laneStates(withTail(baseCounts(), [5, 6, 0, 1, 0]));
+        expect(followup.M3.three_sequence.armed).toBe(true);
+        expect(followup.M3.three_sequence.second_ready).toBe(true);
+        expect(followup.M3.three_sequence.phase).toBe('follow-up due');
+        expect(followup.M3.entry_ready).toBe(false);
+    });
+});
+
 describe('MODE 4 selection', () => {
     it.each([
         ['one', true, false],
@@ -135,15 +196,24 @@ describe('MODE 4 selection', () => {
         ['both', true, true],
     ] as const)('maps the %s selection to its lane flags', (selection, one, two) => {
         const flags = over2SelectionFlags(selection);
-        expect(flags).toEqual({ one, two });
-        expect(over2SelectionOf({ over2_mode_one: one, over2_mode_two: two })).toBe(selection);
+        expect(flags).toEqual({ one, two, three: false });
+        expect(
+            over2SelectionOf({ over2_mode_one: one, over2_mode_two: two, over2_mode_three: false })
+        ).toBe(selection);
+    });
+
+    it('selects mode three alone without enabling the other lanes', () => {
+        expect(over2SelectionFlags('three')).toEqual({ one: false, two: false, three: true });
+        expect(
+            over2SelectionOf({ over2_mode_one: true, over2_mode_two: true, over2_mode_three: true })
+        ).toBe('three');
     });
 
     it('selects one mode alone without disturbing the other mode flag', () => {
         const only_two = over2SelectionFlags('two' satisfies Over2Selection);
-        expect(only_two).toEqual({ one: false, two: true });
+        expect(only_two).toEqual({ one: false, two: true, three: false });
         const only_one = over2SelectionFlags('one');
-        expect(only_one).toEqual({ one: true, two: false });
+        expect(only_one).toEqual({ one: true, two: false, three: false });
     });
 });
 
@@ -188,11 +258,49 @@ describe('MODE 4 candidate selection', () => {
             differs_on: true,
             over2_mode_one: false,
             over2_mode_two: true,
+            over2_mode_three: true,
+            over2_three_runs: 1,
         });
         expect(sanitized.matches_on).toBe(false);
         expect(sanitized.differs_on).toBe(true);
         expect(sanitized.over2_mode_one).toBe(false);
         expect(sanitized.over2_mode_two).toBe(true);
+        expect(sanitized.over2_mode_three).toBe(true);
+        expect(sanitized.over2_three_runs).toBe(1);
+    });
+
+    it('defaults mode three off and its run plan to two runs', () => {
+        const sanitized = sanitizeLogicSettings({ over2: true });
+        expect(sanitized.over2_mode_three).toBe(false);
+        expect(sanitized.over2_three_runs).toBe(2);
+    });
+
+    it('emits the mode three lane with the configured run plan', () => {
+        const digits = withTail(baseCounts(), [0, 1, 2, 5, 4]);
+        const { evaluation } = evaluateLogicMarket(sample(digits), 'ALL', undefined, {
+            ...MODE4_LOGIC,
+            over2_mode_one: false,
+            over2_mode_two: false,
+            over2_mode_three: true,
+        });
+        const candidates = evaluation.by_family.DIGITOVER.filter(item => item.logic?.mode === 'over2');
+        expect(candidates).toHaveLength(1);
+        expect(candidates[0].logic?.over2_lane?.id).toBe('M3');
+        expect(candidates[0].contract).toBe('DIGITOVER');
+        expect(candidates[0].target).toBe(2);
+        expect(candidates[0].logic?.validated).toBe(true);
+        expect(candidates[0].suggested_duration).toBe(1);
+        expect(candidates[0].suggested_runs).toBe(2);
+
+        const single = evaluateLogicMarket(sample(digits), 'ALL', undefined, {
+            ...MODE4_LOGIC,
+            over2_mode_one: false,
+            over2_mode_two: false,
+            over2_mode_three: true,
+            over2_three_runs: 1,
+        }).evaluation.by_family.DIGITOVER.filter(item => item.logic?.mode === 'over2');
+        expect(single).toHaveLength(1);
+        expect(single[0].suggested_runs).toBe(1);
     });
 });
 
@@ -210,5 +318,17 @@ describe('MODE 4 revalidation and exit', () => {
         expect(holds.exit).toBe(false);
         const broken = logicExit(countsToDigits(oddMostCounts()), 'DIGITOVER', 2, { over2_mode: 'M2' });
         expect(broken.exit).toBe(true);
+    });
+
+    it('revalidates and exits mode three on its stricter statistics', () => {
+        const digits = withTail(baseCounts(), [3, 4, 0, 1, 7]);
+        expect(over2EntryCheck(digits, 'M3').ok).toBe(true);
+        expect(logicExit(digits, 'DIGITOVER', 2, { over2_mode: 'M3' }).exit).toBe(false);
+
+        const weak = countsToDigits([80, 200, 80, 400, 120, 120, 0, 0, 0, 0]);
+        const blocked = over2EntryCheck(weak, 'M3');
+        expect(blocked.ok).toBe(false);
+        expect(blocked.reason).toMatch(/4–9/);
+        expect(logicExit(weak, 'DIGITOVER', 2, { over2_mode: 'M3' }).exit).toBe(true);
     });
 });

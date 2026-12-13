@@ -458,12 +458,12 @@ export const BUILT_IN_SPECS: AiBlockSpec[] = [
         type: 'ai_entry_over2',
         displayName: 'Over 2 Entry Gate',
         description:
-            'Signals entry only when the Over 2 strategy is active and its trigger fires: mode one waits until the moving window touches two distinct digits among 0, 1, 2; mode two waits for 3+ consecutive upper ticks (0-4), a lower tick (5-9), then the first return to 0-4. Statistics are revalidated before every trade.',
+            'Signals entry only when the Over 2 strategy is active and its trigger fires: mode one waits until the moving window touches two distinct digits among 0, 1, 2; mode two waits for 3+ consecutive upper ticks (0-4), a lower tick (5-9), then the first return to 0-4; mode three waits for two touches among 0, 1, 2 then the first 5-9 digit for the first run, and the next 0 or 1 for the second run when 2 runs are configured. Statistics are revalidated before every trade.',
         purpose: 'Gate Over 2 purchases on the strategy trigger and live 1000-tick statistics.',
         usage:
-            'Connect the Boolean output into an entry condition. The handler recomputes the last 1000 digits each tick: at least two of 0, 1, 2 must sit below 10%, the most digit must beat 2 (and be even for mode two), and the second most must beat 2.',
-        example: 'Over 2 entry gate: mode one — scan each trade',
-        message0: 'Over 2 entry gate: %1 — scan each trade',
+            'Connect the Boolean output into an entry condition. The handler recomputes the last 1000 digits each tick: at least two of 0, 1, 2 must sit below 10%, the most digit must beat 2 (and be even for mode two), and the second most must beat 2. Mode three additionally requires the most and second most digits to be 4-9 and never repeats the follow-up run for the same first-run signal.',
+        example: 'Over 2 entry gate: mode three, 2 runs — scan each trade',
+        message0: 'Over 2 entry gate: %1, %2 — scan each trade',
         args0: [
             {
                 type: 'field_dropdown',
@@ -471,13 +471,22 @@ export const BUILT_IN_SPECS: AiBlockSpec[] = [
                 options: [
                     ['mode one', 'one'],
                     ['mode two', 'two'],
+                    ['mode three', 'three'],
+                ],
+            },
+            {
+                type: 'field_dropdown',
+                name: 'RUNS',
+                options: [
+                    ['1 run', '1'],
+                    ['2 runs', '2'],
                 ],
             },
         ],
         output: 'Boolean',
         handler: 'entry_over2',
-        paramMap: { mode: { field: 'MODE' } },
-        defaults: { MODE: 'one' },
+        paramMap: { mode: { field: 'MODE' }, runs: { field: 'RUNS', numeric: true } },
+        defaults: { MODE: 'one', RUNS: '2' },
         builtIn: true,
     },
     {

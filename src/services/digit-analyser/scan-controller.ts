@@ -1826,13 +1826,32 @@ export class ScanAnalyserController {
         this.set({ logic: next, last_decision: null, error: null });
     }
 
-    /** MODE 4 runs one chosen Over 2 mode, or both together. */
+    /** MODE 4 runs one chosen Over 2 mode (one, two or three), or one+two together. */
     setOver2Selection(selection: Over2Selection) {
         if (this.state.scanning) return;
         const flags = over2SelectionFlags(selection);
         const logic = this.state.logic;
-        if (logic.over2_mode_one === flags.one && logic.over2_mode_two === flags.two) return;
-        const next = sanitizeLogicSettings({ ...logic, over2_mode_one: flags.one, over2_mode_two: flags.two });
+        if (
+            logic.over2_mode_one === flags.one &&
+            logic.over2_mode_two === flags.two &&
+            logic.over2_mode_three === flags.three
+        )
+            return;
+        const next = sanitizeLogicSettings({
+            ...logic,
+            over2_mode_one: flags.one,
+            over2_mode_two: flags.two,
+            over2_mode_three: flags.three,
+        });
+        saveLogic(next);
+        this.set({ logic: next, last_decision: null, error: null });
+    }
+
+    /** MODE 4 mode three runs the first run only (1) or the first then second (2). */
+    setOver2ThreeRuns(runs: number) {
+        if (this.state.scanning) return;
+        const next = sanitizeLogicSettings({ ...this.state.logic, over2_three_runs: runs });
+        if (next.over2_three_runs === this.state.logic.over2_three_runs) return;
         saveLogic(next);
         this.set({ logic: next, last_decision: null, error: null });
     }
@@ -3250,7 +3269,7 @@ export class ScanAnalyserController {
         // market again and skips the contracts this session already used.
         // MODE 3 also re-analyses at every segment boundary so both the
         // Matches and Differs rules keep following the live digit percentages.
-        // MODE 4 re-analyses at every boundary too, so both Over 2 lanes are
+        // MODE 4 re-analyses at every boundary too, so every Over 2 strategy is
         // rebuilt from the market's own 1000 ticks.
         const refresh = this.state.risk.auto_rescan || session.method === 'matches' || session.method === 'over2';
         if (!refresh && signal && candidate && Date.now() - signal.ts <= SIGNAL_TTL_MS) {
@@ -3406,6 +3425,12 @@ export class ScanAnalyserController {
                     session.method === 'over2' && refreshed.logic?.mode === 'over2'
                         ? refreshed.logic.over2_lane?.id ?? null
                         : null,
+                entry_over2_runs:
+                    session.method === 'over2' &&
+                    refreshed.logic?.mode === 'over2' &&
+                    refreshed.logic.over2_lane?.id === 'M3'
+                        ? (state.logic.over2_three_runs === 1 ? 1 : 2)
+                        : undefined,
                 // Logic sessions scan their entry once per segment, then trade
                 // the remaining runs before the rescan rebuilds the bot.
                 entry_scan: session.method === 'logic' ? 'once' : 'each_trade',

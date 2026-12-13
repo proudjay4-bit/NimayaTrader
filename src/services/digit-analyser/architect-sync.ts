@@ -54,7 +54,9 @@ export type ArchitectSignalInput = {
     /** Digit the bot waits for before buying; absent keeps legacy immediate entry. */
     entry_digit?: number | null;
     /** MODE 4 gate: the Over 2 strategy whose trigger the bot must wait for. */
-    entry_over2?: 'M1' | 'M2' | null;
+    entry_over2?: 'M1' | 'M2' | 'M3' | null;
+    /** MODE 4 mode three run plan: first run only (1) or first then second (2). */
+    entry_over2_runs?: 1 | 2;
     /** Recheck the gate before every trade, or scan the entry only once. */
     entry_scan?: 'each_trade' | 'once';
     autorun: boolean;
@@ -145,12 +147,19 @@ export function signalInstruction(input: ArchitectSignalInput): string {
     // conditions block re-checks it on every tick, before every trade.
     const entry = validEntryDigit(input.entry_digit);
     const scan = input.entry_scan === 'once' ? 'scan the entry once' : 'scan each trade';
-    const over2 =
+    const over2Mode =
         input.entry_over2 === 'M1'
-            ? 'Over 2 mode one'
+            ? 'mode one'
             : input.entry_over2 === 'M2'
-              ? 'Over 2 mode two'
-              : null;
+              ? 'mode two'
+              : input.entry_over2 === 'M3'
+                ? 'mode three'
+                : null;
+    const over2Runs =
+        input.entry_over2 === 'M3'
+            ? `, runs ${input.entry_over2_runs === 1 ? 1 : 2}`
+            : '';
+    const over2 = over2Mode ? `Over 2 ${over2Mode}${over2Runs}` : null;
     const gate = entry === null ? (over2 ? `, entry gate ${over2}, ${scan}` : '') : `, entry digit equals ${entry}, ${scan}`;
     const base = `Build ${article(contract)} ${contract} bot on ${input.market.display}${prediction}, ${risk}`;
     // Reset strategies have no digit-frequency analysis block and no digit
@@ -224,8 +233,15 @@ export function instructionMismatches(input: ArchitectSignalInput, instruction: 
         mismatch(
             'Over 2 entry mode',
             String(over2Gate.params.mode),
-            input.entry_over2 === 'M2' ? 'two' : 'one'
+            input.entry_over2 === 'M2' ? 'two' : input.entry_over2 === 'M3' ? 'three' : 'one'
         );
+        if (input.entry_over2 === 'M3') {
+            mismatch(
+                'Over 2 runs',
+                Number(over2Gate.params.runs),
+                input.entry_over2_runs === 1 ? 1 : 2
+            );
+        }
     }
     return issues;
 }
@@ -275,9 +291,15 @@ function evidenceText(input: ArchitectSignalInput): string {
     }
     if (input.entry_over2) {
         parts.push(
-            input.entry_over2 === 'M2'
-                ? 'Over 2 mode two entry gate: the bot waits for 3+ consecutive upper ticks (0–4), then a lower tick (5–9), then the first return to 0–4, and revalidates the 1000-tick statistics before every purchase.'
-                : 'Over 2 mode one entry gate: the bot waits until the moving window touches two distinct digits among 0, 1, 2, and revalidates the 1000-tick statistics before every purchase.'
+            input.entry_over2 === 'M3'
+                ? `Over 2 mode three entry gate: the bot waits until the window touches two digits among 0, 1, 2, then buys on the first 5–9 digit, and ${
+                      input.entry_over2_runs === 1
+                          ? 'stops after that first run'
+                          : 'buys the follow-up run on the next 0 or 1 before the cycle restarts'
+                  }, revalidating the 1000-tick statistics before every purchase.`
+                : input.entry_over2 === 'M2'
+                  ? 'Over 2 mode two entry gate: the bot waits for 3+ consecutive upper ticks (0–4), then a lower tick (5–9), then the first return to 0–4, and revalidates the 1000-tick statistics before every purchase.'
+                  : 'Over 2 mode one entry gate: the bot waits until the moving window touches two distinct digits among 0, 1, 2, and revalidates the 1000-tick statistics before every purchase.'
         );
     }
     if (input.quality) parts.push(`Evidence strength ${input.quality}.`);
